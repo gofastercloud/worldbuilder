@@ -1,0 +1,3 @@
+# Codex: user-invoked only (mirrors `disable-model-invocation: true` in SKILL.md for Claude Code).
+policy:
+  allow_implicit_invocation: false

@@ -1,0 +1,1020 @@
+#!/usr/bin/env python3
+"""Antigravity (.agents/hooks.json) adapter for groundhog-agency guards and token controls.
+
+Implements Antigravity's camelCase stdin/stdout JSON contract for:
+  pretool-command  PreToolUse on run_command: safety guards + trim.py overwrite wrapping
+  pretool-read     PreToolUse on read_file: deny unbounded reads >250 lines with repomap outline
+  posttool         PostToolUse on edit_file|write_file: fast ruff check --fix + ruff format
+  preinvocation    PreInvocation: turn circuit breaker + context, cold-resume, and model-switch guards
+  pretool          Generic PreToolUse dispatcher routing by toolCall.name
+
+Stdlib only (Python 3.9+). Works under ``python3 -I`` isolated mode.
+"""
+
+from __future__ import annotations
+
+import sys
+
+if sys.version_info < (3, 9):  # noqa: UP036 (hooks may run on any python3 on PATH)
+    print('{"decision":"deny","reason":"groundhog-agency hooks require Python 3.9 or later"}')
+    sys.exit(0)
+
+import argparse
+import importlib.util
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import time
+from contextlib import suppress
+from datetime import datetime, timezone
+from pathlib import Path
+from types import ModuleType
+
+HERE = Path(__file__).resolve().parent
+
+READ_LINE_LIMIT = 250
+DEFAULT_TURN_WARN = 25
+DEFAULT_TURN_STOP = 40
+DEFAULT_CTX_WARN_TOKENS = 120_000
+DEFAULT_CTX_HALT_TOKENS = 180_000
+DEFAULT_IDLE_RESET_SECS = 300
+DEFAULT_IDLE_CTX_TOKENS = 80_000
+DEFAULT_MODEL_SWITCH_CTX_TOKENS = 50_000
+DEFAULT_MODEL_SWITCH_MODE = "terminate"
+_TRANSCRIPT_TAIL_BYTES = 2_000_000
+_MAX_GUARD_MARKERS = 32
+_MAX_READ_RECORDS = 200
+_MAX_OUTLINE_LINES = 40
+_MAX_OUTLINE_CHARS = 1500
+_MAX_RUFF_CHARS = 1500
+
+_SHELL_OPERATORS = frozenset({";", "|", "||", "&", "&&", ">", ">>", "<", "<<", "(", ")"})
+_GIT_VAL_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
+_WORKTREE_MARKER_RE = re.compile(
+    r"(?:^|/)(?:\.gemini/antigravity/worktrees|\.claude/worktrees|\.worktrees)(?:/|$)|(?:^|/)subagent-"
+)
+
+
+def _load_sibling(name: str, filename: str) -> ModuleType:
+    mod_name = f"{name}_for_agy_hooks"
+    existing = sys.modules.get(mod_name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(mod_name, HERE / filename)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+gtq = _load_sibling("gtq", "gtq.py")
+repomap = _load_sibling("repomap", "repomap.py")
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _read_stdin_json() -> dict[str, object]:
+    raw = sys.stdin.read()
+    if not raw.strip():
+        return {}
+    parsed = json.loads(raw)
+    if not isinstance(parsed, dict):
+        raise ValueError("hook stdin payload must be a JSON object")
+    return parsed
+
+
+def _resolve_project(data: dict[str, object]) -> Path:
+    roots = data.get("workspaceRoots")
+    if isinstance(roots, list):
+        for entry in roots:
+            if isinstance(entry, str) and entry.strip():
+                return Path(os.path.expanduser(entry.strip()))
+    for key in ("workingDirectory", "cwd"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            return Path(os.path.expanduser(val.strip()))
+    return Path.cwd()
+
+
+def _extract_tool_call(data: dict[str, object]) -> tuple[str, dict[str, object]]:
+    tool_call = data.get("toolCall")
+    if isinstance(tool_call, dict):
+        name = str(tool_call.get("name") or "")
+        raw_args = tool_call.get("args")
+        args: dict[str, object] = raw_args if isinstance(raw_args, dict) else {}
+        return name, args
+    name = str(data.get("toolName") or data.get("tool_name") or "")
+    raw_args = data.get("toolInput") or data.get("tool_input") or data.get("args")
+    args = raw_args if isinstance(raw_args, dict) else {}
+    return name, args
+
+
+def _extract_command(args: dict[str, object]) -> tuple[str, str]:
+    for key in ("CommandLine", "commandLine", "command"):
+        val = args.get(key)
+        if isinstance(val, str):
+            return key, val
+    return "CommandLine", ""
+
+
+def _extract_path(args: dict[str, object]) -> str:
+    for key in ("Path", "path", "filePath", "file_path", "TargetFile"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _extract_line_bound(args: dict[str, object], keys: tuple[str, ...]) -> int | str | None:
+    for key in keys:
+        if key in args:
+            val = args[key]
+            if val is None or val == "":
+                continue
+            if isinstance(val, (int, str)):
+                return val
+    return None
+
+
+def is_agy_subagent(data: dict[str, object]) -> bool:
+    """Return True when the hook payload or workspace identifies a subagent run."""
+    if data.get("isSubagent") is True or data.get("is_subagent") is True:
+        return True
+    for key in ("agentId", "agent_id", "parentConversationId", "parent_conversation_id", "parentSessionId"):
+        if data.get(key):
+            return True
+    for key in ("agentType", "agent_type", "agentName"):
+        val = str(data.get(key) or "").strip().lower()
+        if val in gtq.SUBAGENT_TYPES:
+            return True
+    if os.environ.get("AGY_SUBAGENT", "").strip().lower() in {"1", "true", "yes"}:
+        return True
+    for env_key in ("AGENT_ROLE", "AGENT_NAME"):
+        if os.environ.get(env_key, "").strip().lower() in gtq.SUBAGENT_TYPES:
+            return True
+    project = _resolve_project(data)
+    return bool(_WORKTREE_MARKER_RE.search(project.as_posix()))
+
+
+def _git_subcommand(tokens: list[str]) -> str | None:
+    if not tokens or Path(tokens[0]).name not in {"git", "agent-git"}:
+        return None
+    skip_next = False
+    for tok in tokens[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in _GIT_VAL_FLAGS:
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        return tok
+    return None
+
+
+def _should_wrap_trim(cmd: str) -> bool:
+    stripped = cmd.strip()
+    if not stripped or "\n" in stripped or "`" in stripped or "$(" in stripped:
+        return False
+    try:
+        lexer = shlex.shlex(stripped, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    for tok in tokens:
+        if tok in _SHELL_OPERATORS or tok.endswith((";", "&", "|")):
+            return False
+        name = Path(tok).name
+        if name in {"trim.py", "agency-trim"}:
+            return False
+
+    head = Path(tokens[0]).name
+    if head == "pytest" or head.startswith("pytest-"):
+        return True
+    if head == "uv" and tokens[1:3] == ["run", "pytest"]:
+        return True
+    if head.startswith("python") and tokens[1:3] == ["-m", "pytest"]:
+        return True
+    if head == "make" and "verify" in tokens[1:]:
+        return True
+    return _git_subcommand(tokens) in {"diff", "status"}
+
+
+def _trim_script_ref(project: Path) -> str:
+    trim_path = HERE / "trim.py"
+    with suppress(ValueError):
+        return trim_path.relative_to(project).as_posix()
+    return str(trim_path)
+
+
+def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
+    """Handle Antigravity PreToolUse on ``run_command``."""
+    _name, args = _extract_tool_call(data)
+    cmd_key, cmd = _extract_command(args)
+    if not cmd.strip():
+        return {"decision": "allow"}
+
+    project = _resolve_project(data)
+
+    if gtq.CRED_IN_CMD.search(cmd):
+        return {
+            "decision": "deny",
+            "reason": "groundhog-agency: subagents may not read credentials or the environment",
+        }
+
+    if is_agy_subagent(data):
+        reason = gtq.subagent_tool_denial("Bash", {"command": cmd})
+    else:
+        reason = gtq.main_tool_denial("Bash", {"command": cmd}, project)
+
+    if reason:
+        return {"decision": "deny", "reason": f"groundhog-agency: {reason}"}
+
+    if _should_wrap_trim(cmd):
+        trim_ref = _trim_script_ref(project)
+        return {
+            "decision": "allow",
+            "overwrite": {cmd_key: f"python3 -I {shlex.quote(trim_ref)} -- {cmd.strip()}"},
+        }
+
+    return {"decision": "allow"}
+
+
+def _resolve_target_path(raw_path: str, project: Path) -> Path:
+    expanded = os.path.expanduser(raw_path)
+    p = Path(expanded)
+    if not p.is_absolute():
+        p = project / p
+    return p
+
+
+def _path_candidates(raw_path: str, project: Path) -> list[str]:
+    expanded = os.path.expanduser(raw_path)
+    candidates: list[str] = []
+    for base in (Path(expanded), _resolve_target_path(raw_path, project)):
+        norm = os.path.normpath(str(base))
+        if norm not in candidates:
+            candidates.append(norm)
+        with suppress(OSError, ValueError):
+            real = os.path.realpath(base)
+            if real not in candidates:
+                candidates.append(real)
+    return candidates
+
+
+def _count_text_lines(path: Path) -> int | None:
+    """Return line count for text files, or None for binary/unreadable files."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(8192)
+            if b"\x00" in head:
+                return None
+            fh.seek(0)
+            return sum(1 for _ in fh)
+    except OSError:
+        return None
+
+
+def _format_outline(target: Path) -> str:
+    spans = repomap.extract_outline(target)
+    if not spans:
+        return "(no symbols extracted; specify StartLine and EndLine)"
+    lines: list[str] = []
+    total_chars = 0
+    for idx, span in enumerate(spans):
+        entry = span.format()
+        if idx >= _MAX_OUTLINE_LINES or total_chars + len(entry) + 1 > _MAX_OUTLINE_CHARS:
+            lines.append(f"... (+{len(spans) - idx} more symbols)")
+            break
+        lines.append(entry)
+        total_chars += len(entry) + 1
+    return "\n".join(lines)
+
+
+def _parse_positive_int(val: int | str | None) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val if val >= 1 else None
+    stripped = val.strip()
+    if not stripped.isdigit():
+        return None
+    parsed = int(stripped)
+    return parsed if parsed >= 1 else None
+
+
+def _is_symlink_safe(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return True
+
+
+def _merge_read_intervals(intervals: list[tuple[int, int | None]]) -> list[tuple[int, int | None]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda iv: (iv[0], 1 if iv[1] is None else 0, iv[1] or 0))
+    merged: list[tuple[int, int | None]] = [ordered[0]]
+    for cur_start, cur_end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if prev_end is None:
+            continue
+        if cur_start <= prev_end + 1:
+            new_end = None if cur_end is None else max(prev_end, cur_end)
+            merged[-1] = (prev_start, new_end)
+        else:
+            merged.append((cur_start, cur_end))
+    return merged
+
+
+def _intervals_cover(intervals: list[tuple[int, int | None]], start: int, end: int | None) -> bool:
+    for iv_start, iv_end in intervals:
+        if iv_start <= start and (iv_end is None or (end is not None and end <= iv_end)):
+            return True
+    return False
+
+
+def _read_state_records(state_path: Path) -> list[dict[str, object]]:
+    raw = _load_guard_state(state_path)
+    items = raw.get("records")
+    if not isinstance(items, list):
+        return []
+    records: list[dict[str, object]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        rpath = item.get("resolved_path")
+        start = item.get("start_line")
+        end = item.get("end_line")
+        mtime = item.get("mtime_ns")
+        if not isinstance(rpath, str) or not rpath:
+            continue
+        if not isinstance(start, int) or isinstance(start, bool) or start < 1:
+            continue
+        if end is not None and (not isinstance(end, int) or isinstance(end, bool) or end < start):
+            continue
+        if not isinstance(mtime, int) or isinstance(mtime, bool) or mtime < 0:
+            continue
+        records.append(
+            {
+                "resolved_path": rpath,
+                "start_line": start,
+                "end_line": end,
+                "mtime_ns": mtime,
+            }
+        )
+    return records
+
+
+def _duplicate_read_reason(raw_path: str, req_start: int, req_end: int | None, is_full_file: bool) -> str:
+    if is_full_file:
+        return (
+            f"groundhog-agency: all lines of {raw_path} "
+            "were already read in this conversation (file unchanged)"
+        )
+    end_label = "EOF" if req_end is None else str(req_end)
+    return (
+        f"groundhog-agency: lines {req_start}-{end_label} of {raw_path} "
+        "were already read in this conversation (file unchanged)"
+    )
+
+
+def _check_and_record_read(
+    data: dict[str, object],
+    project: Path,
+    *,
+    raw_path: str,
+    resolved: Path,
+    mtime_ns: int,
+    req_start: int,
+    req_end: int | None,
+    is_full_file: bool,
+    line_count: int | None,
+) -> str | None:
+    agency = _safe_agency_dir(project)
+    if agency is None:
+        return None
+
+    state_file = f"agy-reads-{_conversation_key(data)}.json"
+    state_path = agency / state_file
+    if _is_symlink_safe(state_path):
+        return None
+
+    resolved_path = str(resolved)
+    records = _read_state_records(state_path)
+    matching: list[tuple[int, int | None]] = []
+    others: list[dict[str, object]] = []
+    for rec in records:
+        if rec["resolved_path"] == resolved_path:
+            if rec["mtime_ns"] == mtime_ns:
+                start_val = rec["start_line"]
+                end_val = rec["end_line"]
+                assert isinstance(start_val, int)
+                assert end_val is None or isinstance(end_val, int)
+                matching.append((start_val, end_val))
+        else:
+            others.append(rec)
+
+    if matching:
+        merged = _merge_read_intervals(matching)
+        covered = _intervals_cover(merged, req_start, req_end)
+        if not covered and req_end is None:
+            if line_count is None:
+                line_count = _count_text_lines(resolved)
+            if line_count is not None:
+                covered = _intervals_cover(merged, req_start, max(req_start, line_count))
+        if covered:
+            return _duplicate_read_reason(raw_path, req_start, req_end, is_full_file)
+
+    new_intervals = _merge_read_intervals([*matching, (req_start, req_end)])
+    updated_for_file: list[dict[str, object]] = [
+        {
+            "resolved_path": resolved_path,
+            "start_line": iv_start,
+            "end_line": iv_end,
+            "mtime_ns": mtime_ns,
+        }
+        for iv_start, iv_end in new_intervals
+    ]
+    updated_records = [*others, *updated_for_file]
+    updated_records = updated_records[-_MAX_READ_RECORDS:] if _MAX_READ_RECORDS > 0 else []
+    _save_guard_state(agency, state_file, {"records": updated_records})
+    return None
+
+
+def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
+    """Handle Antigravity PreToolUse on ``read_file``."""
+    _name, args = _extract_tool_call(data)
+    raw_path = _extract_path(args)
+    if not raw_path:
+        return {"decision": "allow"}
+
+    project = _resolve_project(data)
+    for cand in _path_candidates(raw_path, project):
+        if gtq.CRED_PATH.search(cand):
+            return {
+                "decision": "deny",
+                "reason": f"groundhog-agency: cannot read credentials ({raw_path})",
+            }
+
+    target = _resolve_target_path(raw_path, project)
+    try:
+        st = target.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return {"decision": "allow"}
+        resolved = target.resolve()
+    except OSError:
+        return {"decision": "allow"}
+
+    raw_start = _extract_line_bound(args, ("StartLine", "startLine", "start_line"))
+    raw_end = _extract_line_bound(args, ("EndLine", "endLine", "end_line"))
+    is_full_file = raw_start is None and raw_end is None
+
+    line_count: int | None = None
+    if is_full_file:
+        line_count = _count_text_lines(resolved)
+        if line_count is not None and line_count > READ_LINE_LIMIT:
+            outline = _format_outline(resolved)
+            reason = (
+                f"groundhog-agency: {raw_path} is {line_count} lines (>{READ_LINE_LIMIT}). "
+                f"Re-call read_file with StartLine and EndLine.\n"
+                f"repomap.py outline {raw_path}:\n{outline}"
+            )
+            return {"decision": "deny", "reason": reason}
+
+    req_start = 1 if raw_start is None else _parse_positive_int(raw_start)
+    if req_start is None:
+        return {"decision": "allow"}
+    req_end = None if raw_end is None else _parse_positive_int(raw_end)
+    if raw_end is not None and (req_end is None or req_end < req_start):
+        return {"decision": "allow"}
+
+    deny_reason = _check_and_record_read(
+        data,
+        project,
+        raw_path=raw_path,
+        resolved=resolved,
+        mtime_ns=st.st_mtime_ns,
+        req_start=req_start,
+        req_end=req_end,
+        is_full_file=is_full_file,
+        line_count=line_count,
+    )
+    if deny_reason is not None:
+        return {"decision": "deny", "reason": deny_reason}
+    return {"decision": "allow"}
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 18].rstrip() + "\n... [truncated]"
+
+
+def handle_posttool(data: dict[str, object]) -> dict[str, object]:
+    """Handle Antigravity PostToolUse on ``edit_file|write_file``."""
+    _name, args = _extract_tool_call(data)
+    raw_path = _extract_path(args)
+    if not raw_path:
+        return {}
+
+    project = _resolve_project(data)
+    target = _resolve_target_path(raw_path, project)
+    if target.suffix != ".py" or not target.is_file():
+        return {}
+
+    ruff_bin = shutil.which("ruff")
+    if not ruff_bin:
+        return {}
+
+    diagnostics: list[str] = []
+    for subcmd in (["check", "--fix", str(target)], ["format", str(target)]):
+        try:
+            proc = subprocess.run(
+                [ruff_bin, *subcmd],
+                cwd=project,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
+        if proc.returncode != 0:
+            msg = (proc.stdout or proc.stderr or f"ruff {subcmd[0]} failed").strip()
+            if msg:
+                diagnostics.append(msg)
+
+    if not diagnostics:
+        return {}
+
+    summary = _truncate_text("\n".join(diagnostics), _MAX_RUFF_CHARS)
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PostToolUse",
+            "additionalContext": f"ruff issues in {raw_path}:\n{summary}",
+        }
+    }
+
+
+def _current_branch(project: Path) -> str:
+    git_bin = shutil.which("git") or shutil.which("agent-git")
+    if not git_bin:
+        return ""
+    try:
+        proc = subprocess.run(
+            [git_bin, "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=project,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _ticket_key(data: dict[str, object], project: Path) -> tuple[str, str]:
+    raw_ticket = data.get("ticket")
+    if isinstance(raw_ticket, (int, str)) and str(raw_ticket).strip().lstrip("#").isdigit():
+        num = str(raw_ticket).strip().lstrip("#")
+        return f"ticket-{num}", f"t-{num}"
+
+    branch = _current_branch(project)
+    ticket = gtq.ticket_of(branch) if branch else ""
+    if ticket:
+        return f"ticket-{ticket}", f"t-{ticket}"
+
+    for key in ("conversationId", "sessionId", "session_id"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            safe = re.sub(r"[^A-Za-z0-9_-]", "", val.strip())[:64]
+            if safe:
+                return f"conv-{safe}", f"session {safe[:12]}"
+
+    return "default", "session"
+
+
+def _nonneg_int(val: object) -> int:
+    if isinstance(val, int) and not isinstance(val, bool):
+        return max(0, val)
+    return 0
+
+
+def _parse_created_at(val: object) -> float:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        fval = float(val)
+        return fval if math.isfinite(fval) and fval > 0 else 0.0
+    if not isinstance(val, str) or not val.strip():
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(val.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    ts = dt.timestamp()
+    return ts if math.isfinite(ts) and ts > 0 else 0.0
+
+
+def read_latest_planner_response(
+    transcript_path: object, *, max_bytes: int = _TRANSCRIPT_TAIL_BYTES
+) -> dict[str, object]:
+    """Tail-read ``transcriptPath`` and return the latest ``PLANNER_RESPONSE`` summary.
+
+    Fails open (returns ``{}``) when ``transcriptPath`` is absent, empty, or malformed.
+    """
+    if isinstance(transcript_path, Path):
+        path = transcript_path
+    elif isinstance(transcript_path, str) and transcript_path.strip():
+        path = Path(os.path.expanduser(transcript_path.strip()))
+    else:
+        return {}
+
+    try:
+        if not path.is_file():
+            return {}
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            if size <= 0:
+                return {}
+            start = max(0, size - max(1, max_bytes))
+            fh.seek(start)
+            raw = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return {}
+
+    lines = raw.splitlines()
+    if start > 0:
+        lines = lines[1:]
+
+    for line in reversed(lines):
+        if "PLANNER_RESPONSE" not in line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or rec.get("type") != "PLANNER_RESPONSE":
+            continue
+        inp = _nonneg_int(rec.get("input_tokens"))
+        read = _nonneg_int(rec.get("cache_read_tokens"))
+        raw_created = rec.get("created_at")
+        created_at = raw_created.strip() if isinstance(raw_created, str) else ""
+        raw_step = rec.get("step_index")
+        if not isinstance(raw_step, int) or isinstance(raw_step, bool):
+            raw_step = rec.get("stepIdx")
+        step_index = raw_step if isinstance(raw_step, int) and not isinstance(raw_step, bool) else None
+        raw_model = rec.get("model")
+        model = raw_model.strip() if isinstance(raw_model, str) else ""
+        return {
+            "tokens": inp + read,
+            "input_tokens": inp,
+            "cache_read_tokens": read,
+            "created_at": created_at,
+            "created_ts": _parse_created_at(raw_created),
+            "model": model,
+            "step_index": step_index,
+        }
+    return {}
+
+
+def _safe_agency_dir(project: Path) -> Path | None:
+    try:
+        return gtq.agency_dir(project)
+    except OSError:
+        return None
+
+
+def _conversation_key(data: dict[str, object]) -> str:
+    for key in ("conversationId", "sessionId", "session_id"):
+        val = data.get(key)
+        if isinstance(val, str) and val.strip():
+            safe = re.sub(r"[^A-Za-z0-9_-]", "", val.strip())[:64]
+            if safe:
+                return safe
+    return "default"
+
+
+def _load_guard_state(state_path: Path) -> dict[str, object]:
+    try:
+        loaded = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return loaded if isinstance(loaded, dict) else {}
+
+
+def _save_guard_state(agency: Path | None, filename: str, state: dict[str, object]) -> bool:
+    if agency is None:
+        return False
+    try:
+        gtq._write_atomic(agency, filename, json.dumps(state, separators=(",", ":")))
+    except OSError:
+        return False
+    return True
+
+
+def _string_list(val: object) -> list[str]:
+    if not isinstance(val, list):
+        return []
+    return [item for item in val if isinstance(item, str)]
+
+
+def _terminate_response(msg: str) -> dict[str, object]:
+    return {
+        "injectSteps": [{"errorMessage": {"userMessage": msg}}],
+        "terminationBehavior": "terminate",
+    }
+
+
+def _system_warning_response(messages: list[str]) -> dict[str, object]:
+    return {
+        "injectSteps": [{"systemMessage": {"systemMessage": msg}} for msg in messages],
+        "terminationBehavior": "",
+    }
+
+
+def _claim_marker(
+    agency: Path | None, state_file: str, state: dict[str, object], bucket: str, marker: str
+) -> tuple[bool, bool]:
+    """Record ``marker`` in ``state[bucket]`` if unseen; return ``(is_new, saved)``."""
+    markers = _string_list(state.get(bucket))
+    if marker in markers:
+        return False, False
+    state[bucket] = [*markers, marker][-_MAX_GUARD_MARKERS:]
+    return True, _save_guard_state(agency, state_file, state)
+
+
+def _step_marker_key(latest: dict[str, object]) -> str:
+    step_val = latest.get("step_index")
+    if isinstance(step_val, int) and not isinstance(step_val, bool):
+        return str(step_val)
+    if latest.get("created_at"):
+        return f"ts:{latest['created_at']}"
+    return "unknown"
+
+
+def _check_cold_resume(
+    latest: dict[str, object],
+    tokens: int,
+    step_key: str,
+    agency: Path | None,
+    state_file: str,
+    state: dict[str, object],
+) -> dict[str, object] | None:
+    idle_secs = max(0, _env_int("AGENCY_IDLE_RESET_SECS", DEFAULT_IDLE_RESET_SECS))
+    idle_ctx = max(1, _env_int("AGENCY_IDLE_CTX_TOKENS", DEFAULT_IDLE_CTX_TOKENS))
+    created_ts_raw = latest.get("created_ts")
+    created_ts = float(created_ts_raw) if isinstance(created_ts_raw, (int, float)) else 0.0
+    if created_ts <= 0 or tokens <= idle_ctx:
+        return None
+    elapsed = time.time() - created_ts
+    if elapsed <= idle_secs:
+        return None
+    is_new, saved = _claim_marker(agency, state_file, state, "cold_resume_steps", step_key)
+    if not (is_new and saved):
+        return None
+    return _terminate_response(
+        f"groundhog-agency: idle {int(elapsed)}s (>{idle_secs}s) with {tokens:,} cached tokens; "
+        "prompt cache likely expired. Start a fresh session from STATUS.md to avoid a "
+        "cold-cache rebuild, or retry immediately to continue."
+    )
+
+
+def _check_model_switch(
+    data: dict[str, object],
+    latest: dict[str, object],
+    tokens: int,
+    step_key: str,
+    agency: Path | None,
+    state_file: str,
+    state: dict[str, object],
+) -> tuple[dict[str, object] | None, str | None]:
+    switch_ctx = max(1, _env_int("AGENCY_MODEL_SWITCH_CTX_TOKENS", DEFAULT_MODEL_SWITCH_CTX_TOKENS))
+    switch_mode = os.environ.get("AGENCY_MODEL_SWITCH_MODE", DEFAULT_MODEL_SWITCH_MODE).strip().lower()
+    raw_model = data.get("modelName")
+    model_name = raw_model.strip() if isinstance(raw_model, str) else ""
+    prev_raw = latest.get("model")
+    prev_model = prev_raw.strip() if isinstance(prev_raw, str) else ""
+    if (
+        not model_name
+        or model_name.lower() == "auto"
+        or not prev_model
+        or model_name == prev_model
+        or tokens <= switch_ctx
+    ):
+        return None, None
+    switch_marker = f"{step_key}:{model_name}"
+    is_new, saved = _claim_marker(agency, state_file, state, "model_switch_markers", switch_marker)
+    if not is_new:
+        return None, None
+    if switch_mode == "warn":
+        if agency is None or saved:
+            return None, (
+                f"groundhog-agency: mid-session model switch ({prev_model} -> {model_name}) "
+                f"at {tokens:,} tokens invalidates prompt cache. "
+                "Use pinned models per session/subagent."
+            )
+        return None, None
+    if saved:
+        return (
+            _terminate_response(
+                f"groundhog-agency: mid-session model switch ({prev_model} -> {model_name}) "
+                f"at {tokens:,} tokens invalidates prompt cache. Use pinned models per "
+                "session/subagent, or retry immediately to continue."
+            ),
+            None,
+        )
+    return None, None
+
+
+def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[str, object] | None:
+    """Enforce context-ceiling, cold-resume, and model-switch guards from ``transcriptPath``."""
+    latest = read_latest_planner_response(data.get("transcriptPath"))
+    if not latest:
+        return None
+
+    tokens = _nonneg_int(latest.get("tokens"))
+    ctx_warn = max(1, _env_int("AGENCY_CTX_WARN_TOKENS", DEFAULT_CTX_WARN_TOKENS))
+    ctx_halt = max(1, _env_int("AGENCY_CTX_HALT_TOKENS", DEFAULT_CTX_HALT_TOKENS))
+    if tokens >= ctx_halt:
+        return _terminate_response(
+            f"groundhog-agency: context ceiling reached ({tokens:,} tokens >= {ctx_halt:,}). "
+            "Run /handoff and start a fresh session from STATUS.md."
+        )
+
+    agency = _safe_agency_dir(project)
+    state_file = f"agy-guards-{_conversation_key(data)}.json"
+    state = _load_guard_state(agency / state_file) if agency is not None else {}
+    step_key = _step_marker_key(latest)
+
+    cold_halt = _check_cold_resume(latest, tokens, step_key, agency, state_file, state)
+    if cold_halt is not None:
+        return cold_halt
+
+    warnings: list[str] = []
+    switch_halt, switch_warn = _check_model_switch(data, latest, tokens, step_key, agency, state_file, state)
+    if switch_halt is not None:
+        return switch_halt
+    if switch_warn:
+        warnings.append(switch_warn)
+
+    if tokens >= ctx_warn and not bool(state.get("ctx_warned")):
+        state["ctx_warned"] = True
+        if agency is None or _save_guard_state(agency, state_file, state):
+            warnings.append(
+                f"groundhog-agency: context is {tokens:,} tokens (>= {ctx_warn:,}). "
+                "Wrap up the current step and run /handoff before hitting the ceiling."
+            )
+
+    return _system_warning_response(warnings) if warnings else None
+
+
+def _read_turn_count(state_path: Path) -> int:
+    try:
+        loaded = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if isinstance(loaded, dict):
+        turns = loaded.get("turns")
+        if isinstance(turns, int) and not isinstance(turns, bool) and turns >= 0:
+            return turns
+    return 0
+
+
+def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
+    """Handle Antigravity PreInvocation guards and per-ticket turn circuit breaker."""
+    project = _resolve_project(data)
+    warn_threshold = max(1, _env_int("AGY_TURN_WARN", DEFAULT_TURN_WARN))
+    stop_threshold = max(1, _env_int("AGY_TURN_STOP", DEFAULT_TURN_STOP))
+
+    state_key, label = _ticket_key(data, project)
+    filename = f"agy-turns-{state_key}.json"
+    agency = _safe_agency_dir(project)
+    prev_turns = _read_turn_count(agency / filename) if agency is not None else 0
+
+    turns = prev_turns + 1
+    raw_turn_count = data.get("turnCount")
+    if isinstance(raw_turn_count, int) and not isinstance(raw_turn_count, bool) and raw_turn_count > turns:
+        turns = raw_turn_count
+
+    if agency is not None:
+        payload = json.dumps(
+            {"turns": turns, "label": label, "updatedAt": round(time.time(), 3)},
+            separators=(",", ":"),
+        )
+        with suppress(OSError):
+            gtq._write_atomic(agency, filename, payload)
+
+    if turns >= stop_threshold:
+        return {
+            "decision": "deny",
+            "reason": (
+                f"groundhog-agency: circuit breaker tripped at turn {turns}/{stop_threshold} "
+                f"for {label}; stop and report progress or blockers to the maintainer."
+            ),
+        }
+
+    guard_res = _evaluate_transcript_guards(data, project)
+    if guard_res is not None:
+        if guard_res.get("terminationBehavior") != "terminate" and turns >= warn_threshold:
+            turn_msg = (
+                f"groundhog-agency: turn {turns}/{stop_threshold} for {label} — "
+                "wrap up verification and commit, or report blockers."
+            )
+            steps = guard_res.get("injectSteps")
+            if isinstance(steps, list):
+                steps.append({"systemMessage": {"systemMessage": turn_msg}})
+        return guard_res
+
+    if turns >= warn_threshold:
+        msg = (
+            f"groundhog-agency: turn {turns}/{stop_threshold} for {label} — "
+            "wrap up verification and commit, or report blockers."
+        )
+        return {
+            "decision": "allow",
+            "systemMessage": msg,
+            "hookSpecificOutput": {
+                "hookEventName": "PreInvocation",
+                "additionalContext": msg,
+            },
+        }
+
+    return {"decision": "allow"}
+
+
+def handle_pretool(data: dict[str, object]) -> dict[str, object]:
+    """Dispatch generic PreToolUse event based on ``toolCall.name``."""
+    tool_name, _args = _extract_tool_call(data)
+    if tool_name == "run_command":
+        return handle_pretool_command(data)
+    if tool_name == "read_file":
+        return handle_pretool_read(data)
+    return {"decision": "allow"}
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="agy_hooks",
+        description="Antigravity (.agents/hooks.json) hook handlers for groundhog-agency.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("pretool", help="Generic PreToolUse dispatcher")
+    sub.add_parser("pretool-command", help="PreToolUse handler for run_command")
+    sub.add_parser("pretool-read", help="PreToolUse handler for read_file")
+    sub.add_parser("posttool", help="PostToolUse handler for edit_file|write_file")
+    sub.add_parser("preinvocation", help="PreInvocation per-ticket turn circuit breaker")
+    return p
+
+
+_HANDLERS = {
+    "pretool": handle_pretool,
+    "pretool-command": handle_pretool_command,
+    "pretool-read": handle_pretool_read,
+    "posttool": handle_posttool,
+    "preinvocation": handle_preinvocation,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for Antigravity hook handlers."""
+    args = _build_parser().parse_args(argv)
+    is_pretool = args.cmd.startswith("pretool")
+    try:
+        data = _read_stdin_json()
+        result = _HANDLERS[args.cmd](data)
+    except Exception as exc:
+        if is_pretool:
+            result = {
+                "decision": "deny",
+                "reason": f"groundhog-agency: pretool hook failed ({type(exc).__name__}: {exc})",
+            }
+        else:
+            result = {}
+    print(json.dumps(result, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

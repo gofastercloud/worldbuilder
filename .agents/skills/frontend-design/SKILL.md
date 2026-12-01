@@ -4,7 +4,7 @@ description: Vendor-agnostic anti-slop UI, typography, layout, and visual self-v
 argument-hint: "<page, component, or design brief>"
 ---
 
-Apply these rules whenever designing or building websites, landing pages, web apps, or UI components (`$ARGUMENTS`). Works identically across Claude Code, Antigravity, and Codex.
+**Auto-applied for UI work:** these rules are mandatory and automatically loaded on every website, landing page, web app, UI, styling, or rendered-media ticket (`$ARGUMENTS`), not only when `/frontend-design` is explicitly invoked. Derived from Google DeepMind `demolab` frontend-design guidance; works identically across Claude Code, Antigravity, and Codex.
 
 ## 1. Anti-Slop & Visual Direction
 - **Subject-driven palette:** derive colours, surfaces, and contrast rhythm from the actual domain and materials of the project — never default reflexively to dark-slate + neon purple glows or generic beige/rust templates unless explicitly requested.

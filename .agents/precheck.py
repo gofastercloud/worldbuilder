@@ -1,0 +1,590 @@
+#!/usr/bin/env python3
+"""Zero-token deterministic pre-review gate for ticket branches.
+
+Validates a ticket branch mechanically in a temporary worktree before spawning
+a reviewer LLM session: runs the verify command (preferring ``agent-box``),
+checks protected paths via ``gtq.diff_problems``, checks ``Expected files``
+scope, and scans for newly skipped or deleted tests.
+
+Stdlib only (Python 3.9+). Callable as a CLI or imported as a module.
+"""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import fnmatch
+import importlib.util
+import json
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from collections import Counter
+from collections.abc import Sequence
+from contextlib import suppress
+from pathlib import Path
+from types import ModuleType
+
+HERE = Path(__file__).resolve().parent
+
+
+def _load_gtq() -> ModuleType:
+    name = "gtq_for_precheck"
+    existing = sys.modules.get(name)
+    if existing is not None:
+        return existing
+    spec = importlib.util.spec_from_file_location(name, HERE / "gtq.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+gtq = _load_gtq()
+
+TICKET_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+SHELL_META_RE = re.compile(r"[;&|><`$()\n]")
+HEADING_RE = re.compile(r"^##\s+(.+?)\s*$")
+LIST_PREFIX_RE = re.compile(r"^\s*(?:[-*•]|\d+\.)\s+")
+BACKTICK_RE = re.compile(r"`([^`]+)`")
+HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+
+SKIP_DECORATOR_NAMES = frozenset(
+    {
+        "pytest.mark.skip",
+        "pytest.mark.skipif",
+        "pytest.mark.xfail",
+        "mark.skip",
+        "mark.skipif",
+        "mark.xfail",
+        "unittest.skip",
+        "unittest.skipIf",
+        "unittest.skipUnless",
+        "unittest.expectedFailure",
+        "skip",
+        "skipIf",
+        "skipUnless",
+        "expectedFailure",
+        "xfail",
+    }
+)
+SKIP_CALL_NAMES = frozenset(
+    {
+        "pytest.skip",
+        "pytest.xfail",
+        "self.skipTest",
+        "unittest.TestCase.skipTest",
+        "pytest.mark.skip",
+        "pytest.mark.skipif",
+        "pytest.mark.xfail",
+    }
+)
+SKIP_LINE_RE = re.compile(
+    r"^\+\s*(?:@(?:pytest\.mark\.(?:skip|skipif|xfail)"
+    r"|unittest\.(?:skip|skipIf|skipUnless|expectedFailure))|pytest\.(?:skip|xfail)\()"
+)
+DELETED_TEST_RE = re.compile(r"^-\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)\s*\(")
+ADDED_TEST_RE = re.compile(r"^\+\s*(?:async\s+)?def\s+(test_[A-Za-z0-9_]+)\s*\(")
+
+_AGENT_BOX_INFRA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"Permission denied \(os error 13\)|EACCES", re.IGNORECASE), "uv/sandbox permission denied"),
+    (
+        re.compile(
+            r"Cannot connect to the Docker daemon|Is the docker daemon running"
+            r"|docker: command not found|colima",
+            re.IGNORECASE,
+        ),
+        "container daemon unavailable",
+    ),
+    (
+        re.compile(r"Unable to find image|groundhog-agent-box|OCI runtime|container runtime", re.IGNORECASE),
+        "container image or runtime unavailable",
+    ),
+    (re.compile(r"^agent-box:", re.MULTILINE), "agent-box launcher error"),
+)
+
+
+def _normalise_ticket(ticket: int | str) -> str:
+    cleaned = str(ticket).strip().lstrip("#")
+    if not cleaned or not TICKET_ID_RE.fullmatch(cleaned):
+        raise ValueError(f"invalid ticket identifier: {ticket!r}")
+    return cleaned
+
+
+def _validate_ref(ref: str, label: str) -> str:
+    cleaned = ref.strip()
+    if not cleaned or cleaned.startswith("-") or any(c.isspace() for c in cleaned):
+        raise ValueError(f"invalid {label}: {ref!r}")
+    return cleaned
+
+
+def _git(project: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if check and res.returncode != 0:
+        msg = (res.stderr.strip().splitlines() or ["git failed"])[-1]
+        raise RuntimeError(msg)
+    return res
+
+
+def _resolve_base(project: Path, base: str | None) -> str:
+    if base is not None:
+        return _validate_ref(base, "base branch")
+    default = gtq.default_branch(project)
+    remote_ref = f"refs/remotes/origin/{default}"
+    if _git(project, "rev-parse", "--verify", "--quiet", remote_ref, check=False).returncode == 0:
+        return f"origin/{default}"
+    return default
+
+
+def parse_expected_files(body: str) -> list[str]:
+    """Extract declared file patterns from a ticket's ``## Expected files`` section."""
+    if not body:
+        return []
+    cleaned_body = HTML_COMMENT_RE.sub("", body)
+    lines = cleaned_body.splitlines()
+    in_section = False
+    out: list[str] = []
+    for line in lines:
+        heading = HEADING_RE.match(line)
+        if heading:
+            if in_section:
+                break
+            if heading.group(1).strip().lower() == "expected files":
+                in_section = True
+            continue
+        if not in_section:
+            continue
+        stripped = LIST_PREFIX_RE.sub("", line).strip()
+        if not stripped:
+            continue
+        tick = BACKTICK_RE.search(stripped)
+        candidate = tick.group(1).strip() if tick else stripped.split()[0].strip(",;:")
+        if candidate.lower() in {"none", "(none)", "n/a", "tbd", "-"}:
+            continue
+        normalised = candidate.removeprefix("./")
+        if normalised and normalised not in out:
+            out.append(normalised)
+    return out
+
+
+def fetch_ticket_body(ticket_id: str, project: Path) -> tuple[str | None, str | None]:
+    """Fetch a GitHub issue body using ``agent-gh`` (or ``gh`` fallback)."""
+    for cli in ("agent-gh", "gh"):
+        exe = shutil.which(cli)
+        if not exe:
+            continue
+        try:
+            res = subprocess.run(
+                [exe, "issue", "view", ticket_id, "--json", "body", "-q", ".body"],
+                cwd=project,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return None, f"{cli} failed ({exc})"
+        if res.returncode == 0:
+            return res.stdout, None
+        err = (res.stderr.strip().splitlines() or ["issue view failed"])[-1]
+        return None, f"{cli} issue view failed ({err})"
+    return None, "neither agent-gh nor gh found on PATH"
+
+
+def _matches_expected(path: str, expected: Sequence[str]) -> bool:
+    norm_path = path.removeprefix("./")
+    for raw in expected:
+        exp = raw.removeprefix("./")
+        if exp.endswith("/") and norm_path.startswith(exp):
+            return True
+        if any(ch in exp for ch in "*?[") and fnmatch.fnmatch(norm_path, exp):
+            return True
+        if norm_path == exp:
+            return True
+    return False
+
+
+def _dotted_name(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted_name(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    if isinstance(node, ast.Call):
+        return _dotted_name(node.func)
+    return ""
+
+
+def _collect_py_stats(src: str) -> tuple[Counter[str], Counter[str]]:
+    """Return (test_function_counts, skip_marker_counts) for Python source."""
+    tree = ast.parse(src)
+    tests: Counter[str] = Counter()
+    skips: Counter[str] = Counter()
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name.startswith("test_"):
+                tests[node.name] += 1
+            for dec in node.decorator_list:
+                dname = _dotted_name(dec)
+                if dname in SKIP_DECORATOR_NAMES:
+                    skips[dname] += 1
+        elif isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                dname = _dotted_name(dec)
+                if dname in SKIP_DECORATOR_NAMES:
+                    skips[dname] += 1
+        elif isinstance(node, ast.Call):
+            cname = _dotted_name(node.func)
+            if cname in SKIP_CALL_NAMES:
+                skips[cname] += 1
+        elif isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets):
+                vname = _dotted_name(node.value)
+                if vname in SKIP_DECORATOR_NAMES:
+                    skips[vname] += 1
+    return tests, skips
+
+
+def _git_show(project: Path, rev: str, path: str) -> str:
+    res = _git(project, "show", f"{rev}:{path}", check=False)
+    return res.stdout if res.returncode == 0 else ""
+
+
+def _fallback_diff_test_scan(diff_text: str, path: str) -> list[str]:
+    problems: list[str] = []
+    deleted: Counter[str] = Counter()
+    added: Counter[str] = Counter()
+    for line in diff_text.splitlines():
+        if SKIP_LINE_RE.match(line):
+            problems.append(f"introduced skipped/weakened test in {path}")
+        m_del = DELETED_TEST_RE.match(line)
+        if m_del:
+            deleted[m_del.group(1)] += 1
+        m_add = ADDED_TEST_RE.match(line)
+        if m_add:
+            added[m_add.group(1)] += 1
+    for name, count in deleted.items():
+        if count > added[name]:
+            problems.append(f"deleted test function {name} in {path}")
+    return problems
+
+
+def _find_test_regressions(project: Path, base_ref: str, branch: str, changed: Sequence[str]) -> list[str]:
+    py_files = [p for p in changed if p.endswith(".py")]
+    if not py_files:
+        return []
+
+    mb_res = _git(project, "merge-base", base_ref, branch, check=False)
+    merge_base = mb_res.stdout.strip() if mb_res.returncode == 0 and mb_res.stdout.strip() else base_ref
+
+    per_file: list[tuple[str, Counter[str], Counter[str], Counter[str], Counter[str]]] = []
+    added_globally: Counter[str] = Counter()
+    problems: list[str] = []
+
+    for path in py_files:
+        before_src = _git_show(project, merge_base, path)
+        after_src = _git_show(project, branch, path)
+        try:
+            before_tests, before_skips = (
+                _collect_py_stats(before_src) if before_src else (Counter(), Counter())
+            )
+            after_tests, after_skips = _collect_py_stats(after_src) if after_src else (Counter(), Counter())
+        except SyntaxError:
+            diff_text = _git(
+                project, "diff", "-U0", "--no-renames", f"{base_ref}...{branch}", "--", path
+            ).stdout
+            problems.extend(_fallback_diff_test_scan(diff_text, path))
+            continue
+
+        for name, count in after_tests.items():
+            delta = count - before_tests[name]
+            if delta > 0:
+                added_globally[name] += delta
+        per_file.append((path, before_tests, after_tests, before_skips, after_skips))
+
+    for path, before_tests, after_tests, before_skips, after_skips in per_file:
+        for marker, after_count in after_skips.items():
+            if after_count > before_skips[marker]:
+                problems.append(f"introduced skipped/weakened test ({marker}) in {path}")
+        for name, before_count in before_tests.items():
+            removed = before_count - after_tests[name]
+            if removed > 0:
+                # Allow moving a test across changed files in the same branch.
+                moved = min(removed, added_globally[name])
+                added_globally[name] -= moved
+                if removed - moved > 0:
+                    problems.append(f"deleted test function {name} in {path}")
+
+    return problems
+
+
+def _is_agent_box_infra_failure(returncode: int, output: str) -> str | None:
+    if returncode == 0:
+        return None
+    for pattern, reason in _AGENT_BOX_INFRA_PATTERNS:
+        if pattern.search(output):
+            return reason
+    return None
+
+
+def _build_verify_cmd(verify: str) -> list[str]:
+    stripped = verify.strip()
+    if not stripped:
+        return []
+    if SHELL_META_RE.search(stripped):
+        return ["sh", "-c", stripped]
+    return shlex.split(stripped)
+
+
+def _trim_tail(text: str, max_chars: int = 1200, max_lines: int = 25) -> str:
+    lines = text.strip().splitlines()
+    if len(lines) > max_lines:
+        lines = lines[-max_lines:]
+    joined = "\n".join(lines)
+    if len(joined) > max_chars:
+        return "..." + joined[-max_chars:]
+    return joined
+
+
+def _run_verify(worktree: Path, verify: str, *, timeout: int = 300) -> tuple[bool, str, str, list[str]]:
+    cmd = _build_verify_cmd(verify)
+    if not cmd:
+        return True, "skipped", "", ["verify command empty; skipped"]
+
+    notes: list[str] = []
+    agent_box = shutil.which("agent-box")
+    if agent_box:
+        box_cmd = [agent_box, "--dir", str(worktree), "--", *cmd]
+        try:
+            res = subprocess.run(
+                box_cmd,
+                cwd=worktree,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except OSError as exc:
+            notes.append(f"agent-box failed to start ({exc}); fell back to host")
+        except subprocess.TimeoutExpired:
+            return False, "agent-box", f"verify timed out after {timeout}s", notes
+        else:
+            combined = f"{res.stdout}\n{res.stderr}".strip()
+            infra_reason = _is_agent_box_infra_failure(res.returncode, combined)
+            if infra_reason is None:
+                ok = res.returncode == 0
+                tail = "" if ok else _trim_tail(combined or f"exit {res.returncode}")
+                return ok, "agent-box", tail, notes
+            notes.append(f"agent-box unavailable ({infra_reason}); fell back to host")
+    else:
+        notes.append("agent-box not found on PATH; fell back to host")
+
+    try:
+        host_res = subprocess.run(
+            cmd,
+            cwd=worktree,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except OSError as exc:
+        return False, "host", str(exc), notes
+    except subprocess.TimeoutExpired:
+        return False, "host", f"verify timed out after {timeout}s", notes
+
+    combined = f"{host_res.stdout}\n{host_res.stderr}".strip()
+    ok = host_res.returncode == 0
+    tail = "" if ok else _trim_tail(combined or f"exit {host_res.returncode}")
+    return ok, "host", tail, notes
+
+
+def _trim_diff(raw_diff: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(raw_diff) <= max_chars:
+        return raw_diff
+    omitted = len(raw_diff) - max_chars
+    return raw_diff[:max_chars] + f"\n... [truncated {omitted} chars]"
+
+
+def run_precheck(
+    ticket: int | str,
+    branch: str,
+    *,
+    project: Path | str = ".",
+    verify: str = "make verify",
+    base: str | None = None,
+    expected_files: Sequence[str] | None = None,
+    ticket_body: str | None = None,
+    max_diff_chars: int = 12_000,
+    verify_timeout: int = 300,
+) -> dict[str, object]:
+    """Run deterministic pre-review checks for ``branch`` against ``base``."""
+    ticket_id = _normalise_ticket(ticket)
+    branch_ref = _validate_ref(branch, "branch")
+    project_root = Path(project).resolve()
+
+    blockers: list[str] = []
+    notes: list[str] = []
+    verify_ok = False
+    verify_runner = "none"
+    diff_stat = ""
+    diff_payload = ""
+
+    base_ref = _resolve_base(project_root, base)
+
+    if (
+        _git(
+            project_root, "rev-parse", "--verify", "--quiet", f"{branch_ref}^{{commit}}", check=False
+        ).returncode
+        != 0
+    ):
+        blockers.append(f"branch not found: {branch_ref}")
+    if (
+        _git(
+            project_root, "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}", check=False
+        ).returncode
+        != 0
+    ):
+        blockers.append(f"base ref not found: {base_ref}")
+
+    resolved_expected: list[str]
+    if expected_files is not None:
+        resolved_expected = [e.strip().removeprefix("./") for e in expected_files if e.strip()]
+    else:
+        body = ticket_body
+        if body is None:
+            body, fetch_note = fetch_ticket_body(ticket_id, project_root)
+            if fetch_note:
+                notes.append(f"expected files skipped ({fetch_note})")
+        resolved_expected = parse_expected_files(body or "")
+
+    if not blockers:
+        try:
+            blockers.extend(gtq.diff_problems(project_root, base_ref, branch_ref))
+            changed = [
+                line
+                for line in _git(
+                    project_root, "diff", "--name-only", "--no-renames", f"{base_ref}...{branch_ref}"
+                ).stdout.splitlines()
+                if line.strip()
+            ]
+            if resolved_expected:
+                for path in changed:
+                    if not _matches_expected(path, resolved_expected):
+                        blockers.append(f"outside expected files: {path}")
+            blockers.extend(_find_test_regressions(project_root, base_ref, branch_ref, changed))
+            diff_stat = _git(project_root, "diff", "--stat", f"{base_ref}...{branch_ref}").stdout.strip()
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            blockers.append(f"git diff failed: {exc}")
+
+    worktree = project_root / ".worktrees" / f"review-t-{ticket_id}"
+    created_worktree = False
+    if not any(b.startswith(("branch not found:", "base ref not found:")) for b in blockers):
+        try:
+            worktree.parent.mkdir(parents=True, exist_ok=True)
+            _git(project_root, "worktree", "add", "--detach", str(worktree), branch_ref)
+            created_worktree = True
+            verify_ok, verify_runner, verify_tail, verify_notes = _run_verify(
+                worktree, verify, timeout=verify_timeout
+            )
+            notes.extend(verify_notes)
+            if not verify_ok:
+                detail = f": {verify_tail}" if verify_tail else ""
+                blockers.append(f"verify failed ({verify_runner}){detail}")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            verify_ok = False
+            blockers.append(f"worktree/verify error: {exc}")
+        finally:
+            if created_worktree or worktree.exists():
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(worktree)],
+                    cwd=project_root,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if worktree.exists():
+                    shutil.rmtree(worktree, ignore_errors=True)
+                    subprocess.run(
+                        ["git", "worktree", "prune"],
+                        cwd=project_root,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        check=False,
+                    )
+                with suppress(OSError):
+                    worktree.parent.rmdir()
+
+    passed = verify_ok and not blockers
+    if passed:
+        with suppress(RuntimeError, OSError, subprocess.TimeoutExpired):
+            raw_diff = _git(project_root, "diff", f"{base_ref}...{branch_ref}").stdout
+            diff_payload = _trim_diff(raw_diff, max_diff_chars)
+
+    return {
+        "ticket": ticket_id,
+        "branch": branch_ref,
+        "base": base_ref,
+        "passed": passed,
+        "verify_ok": verify_ok,
+        "verify_runner": verify_runner,
+        "blockers": blockers,
+        "notes": notes,
+        "diff_stat": diff_stat,
+        "diff": diff_payload,
+    }
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Deterministic pre-review gate for ticket branches.")
+    p.add_argument("--ticket", required=True, help="Ticket number (e.g. 33 or #33)")
+    p.add_argument("--branch", required=True, help="Branch name to validate")
+    p.add_argument("--verify", default="make verify", help="Verification command (default: 'make verify')")
+    p.add_argument("--project", default=".", help="Repository root (default: '.')")
+    p.add_argument("--base", default=None, help="Base ref (default: origin/<default-branch>)")
+    p.add_argument(
+        "--expected-file",
+        dest="expected_files",
+        action="append",
+        default=None,
+        help="Expected file path/glob (repeatable; skips GitHub lookup)",
+    )
+    p.add_argument("--ticket-body-file", default=None, help="Path to markdown ticket body")
+    p.add_argument("--max-diff-chars", type=int, default=12_000, help="Max diff characters on pass")
+    return p
+
+
+def main(argv: list[str] | None = None, *, ticket_body: str | None = None) -> int:
+    args = _build_parser().parse_args(argv)
+    body = ticket_body
+    if body is None and args.ticket_body_file:
+        body = Path(args.ticket_body_file).read_text(encoding="utf-8")
+    result = run_precheck(
+        args.ticket,
+        args.branch,
+        project=args.project,
+        verify=args.verify,
+        base=args.base,
+        expected_files=args.expected_files,
+        ticket_body=body,
+        max_diff_chars=args.max_diff_chars,
+    )
+    print(json.dumps(result, separators=(",", ":")))
+    return 0 if result["passed"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
