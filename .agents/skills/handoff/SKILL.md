@@ -16,5 +16,5 @@ Rewrite `STATUS.md` (at most 40 lines; replace stale content, don't append) with
 
 Then:
 1. Make sure every decision that matters is in an issue, PR, or ADR, not only in this conversation.
-2. If `.claude/hooks/gtq.py` is present, run `python3 .claude/hooks/gtq.py report --days 1 --by agent_type` and add the total to the Goal line as `(spend today: $X)`.
+2. Prefer bare `agency-gtq report --days 1 --by agent_type` (falling back to `python3 .agents/gtq.py report --days 1 --by agent_type` only when `agency-gtq` is absent) and add the total to the Goal line as `(spend today: $X)`. Always invoke allowlisted commands (`agency-gtq`, `agency-kb`, `agent-git`, `agent-gh`, `agency-install`) as bare standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
 3. Tell the maintainer: "STATUS.md is current. Start a fresh session (`/clear` in Claude Code) to continue." Don't keep working after the handoff.

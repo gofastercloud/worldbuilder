@@ -21,7 +21,9 @@ import math
 import os
 import re
 import sys
+import tempfile
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -97,6 +99,31 @@ def load_notes(root: Path) -> list[Note]:
     return notes
 
 
+def _sanitise_scalar(text: str) -> str:
+    cleaned = text.replace('"', "'").replace("\r", " ").replace("\n", " ")
+    cleaned = re.sub(r"-{3,}", "-", cleaned)
+    return cleaned.strip()
+
+
+def _sanitise_tag(tag: str) -> str:
+    cleaned = re.sub(r"[\r\n\[\]\"',]+", " ", tag)
+    cleaned = re.sub(r"-{3,}", "-", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip("- ").lower()
+    return cleaned
+
+
+def _write_atomic(dst: Path, content: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp, dst)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
 def add_note(
     root: Path,
     *,
@@ -108,19 +135,30 @@ def add_note(
 ) -> Path:
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}, got {kind!r}")
+    if root.is_symlink():
+        raise ValueError(f"refusing to write to symlinked KB root: {root}")
     folder = root / f"{kind}s"
+    if folder.is_symlink():
+        raise ValueError(f"refusing to write to symlinked KB folder: {folder}")
     folder.mkdir(parents=True, exist_ok=True)
+    root_resolved = root.resolve()
+    if folder.resolve().parent != root_resolved:
+        raise ValueError(f"KB folder resolves outside root: {folder}")
     now = datetime.now()
     stamp = now.strftime("%Y-%m-%d")
-    clean_tags = [t.strip().lower() for t in (tags or []) if t.strip()]
+    clean_tags = [t for raw in (tags or []) if (t := _sanitise_tag(raw))]
     filename = f"{stamp}-{slugify(title)}.md"
     dst = folder / filename
     counter = 2
-    while dst.exists():
+    while dst.exists() or dst.is_symlink():
+        if dst.is_symlink():
+            raise ValueError(f"refusing to write through symlink: {dst}")
         dst = folder / f"{stamp}-{slugify(title)}-{counter}.md"
         counter += 1
-    safe_title = title.replace('"', "'").replace("\n", " ").strip()
-    safe_proj = project.replace('"', "'").replace("\n", " ").strip()
+    if not dst.resolve().is_relative_to(root_resolved):
+        raise ValueError(f"KB note resolves outside root: {dst}")
+    safe_title = _sanitise_scalar(title)
+    safe_proj = _sanitise_scalar(project)
     tag_str = ", ".join(clean_tags)
     content = (
         "---\n"
@@ -132,7 +170,7 @@ def add_note(
         "---\n\n"
         f"{body.strip()}\n"
     )
-    dst.write_text(content, encoding="utf-8")
+    _write_atomic(dst, content)
     return dst
 
 

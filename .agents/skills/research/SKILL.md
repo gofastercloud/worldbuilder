@@ -11,7 +11,7 @@ Research `$ARGUMENTS` rigorously using parallel read-only subagents (or direct t
 - For broad comparisons, library evaluations, or architecture decisions, run one quick search to map the landscape, then decompose into **2–4 non-overlapping tracks** (cap at 2–3 on slower reasoning models).
 
 ## 2. Gather in Parallel (Strict Budgets)
-- Spawn one read-only subagent (`scout` / `research`) per track with:
+- Spawn one read-only subagent per track (Claude Code: `researcher` for web and docs tracks, `scout` for codebase tracks; Antigravity and Codex: their read-only subagent equivalents) with:
   - a distinct angle, scope, and timeframe;
   - a hard budget of **8–12 web/file lookups** per track;
   - a requirement to verify claims against **primary sources** (official docs, release notes, source code, RFCs) rather than secondary snippets.
