@@ -1,80 +1,56 @@
 (() => {
   'use strict';
 
-  // ---- Subtle interactive starfield backdrop
-  const canvas = document.getElementById('starfield');
-  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  if (canvas && canvas.getContext) {
-    const ctx = canvas.getContext('2d');
-    let w = 0;
-    let h = 0;
-    const stars = Array.from({ length: 90 }, (_, i) => ({
-      x: ((i * 73.13) % 100) / 100,
-      y: ((i * 37.91) % 100) / 100,
-      r: 0.6 + (i % 4) * 0.45,
-      s: 0.00004 + (i % 5) * 0.000025,
-      hue: i % 3 === 0 ? '#38bdf8' : i % 3 === 1 ? '#a78bfa' : '#f8fafc',
-      a: 0.25 + (i % 5) * 0.12,
-    }));
-    const resize = () => {
-      w = canvas.width = window.innerWidth;
-      h = canvas.height = window.innerHeight;
-    };
-    resize();
-    window.addEventListener('resize', resize);
-    const draw = () => {
-      ctx.clearRect(0, 0, w, h);
-      for (const st of stars) {
-        if (!reduced) {
-          st.y -= st.s;
-          if (st.y < 0) st.y = 1;
-        }
-        ctx.globalAlpha = st.a;
-        ctx.fillStyle = st.hue;
-        ctx.beginPath();
-        ctx.arc(st.x * w, st.y * h, st.r, 0, Math.PI * 2);
-        ctx.fill();
-      }
-      if (!reduced) requestAnimationFrame(draw);
-    };
-    draw();
-  }
+  // ---- Scroll-reactive borderless header
+  const siteHeader = document.getElementById('site-header');
+  const syncHeader = () => {
+    if (!siteHeader) return;
+    siteHeader.classList.toggle('is-scrolled', window.scrollY > 24);
+  };
+  syncHeader();
+  window.addEventListener('scroll', syncHeader, { passive: true });
 
   // ---- Hero interactive video switcher
   const DEMOS = {
     elderglen: {
       src: 'assets/demos/demo-elderglen-showcase.mp4',
       poster: 'assets/demos/demo-elderglen-showcase.png',
+      vtt: 'assets/demos/demo-elderglen-showcase.vtt',
       hasAudio: true,
-      caption: '<strong>🔊 Realm of Elderglen — Full Narrated Walkthrough</strong> — Unmute for voiceover + auto-ducked orchestral score across 3D causality, tectonic &amp; Parchment maps, 49 artworks, and the Content reader.',
+      caption: '<strong>Realm of Elderglen — Full Narrated Walkthrough.</strong> Unmute for voiceover and auto-ducked orchestral score across 3D causality, tectonic and Parchment maps, 49 artworks, and the Content reader.',
     },
     '3d': {
       src: 'assets/demos/demo-3d-universe.mp4',
       poster: 'assets/demos/demo-3d-universe.png',
-      caption: '<strong>3D Causal Universe</strong> — Morph between Constellation, Chronos Helix, Causal Strata, and Orbital Sphere with streaming causal particle FX and radar navigation.',
+      caption: '<strong>3D Causal Universe.</strong> Morph between Constellation, Chronos Helix, Causal Strata, and Orbital Sphere with streaming causal particle FX and radar navigation.',
     },
     dataviz: {
       src: 'assets/demos/demo-dataviz.mp4',
       poster: 'assets/demos/demo-dataviz.png',
-      caption: '<strong>Timeline, Map, Trade &amp; Life</strong> — Animated Bézier causal arcs, Era Density Scrubber, biome halo atlas, 3-column Trade Sankey, and Ecological Web.',
+      caption: '<strong>Timeline, Map, Trade &amp; Life.</strong> Animated Bézier causal arcs, Era Density Scrubber, biome halo atlas, 3-column Trade Sankey, and Ecological Web.',
     },
     gallery: {
       src: 'assets/demos/demo-command-gallery.mp4',
       poster: 'assets/demos/demo-command-gallery.png',
       hasAudio: true,
-      caption: '<strong>🔊 Gallery, Soundtrack &amp; Voices</strong> — Click <em>Unmute</em> to hear the looping Lyria ambient score and voiced characters (<em>Selene</em> &amp; <em>Lyra</em>) across 20 fal.ai artworks, Lightbox, and Telemetry HUD.',
+      caption: '<strong>Gallery, Soundtrack &amp; Voices.</strong> Click <em>Unmute Audio</em> to hear the looping Lyria ambient score and voiced characters (<em>Selene</em> &amp; <em>Lyra</em>) across 20 fal.ai artworks, Lightbox, and Telemetry HUD.',
     },
   };
 
   const demoVideo = document.getElementById('demo-video');
+  const demoTrack = document.getElementById('demo-track');
   const demoCaption = document.getElementById('demo-caption');
   const unmuteBtn = document.getElementById('stage-unmute');
+
   function syncUnmuteBtn() {
     if (!unmuteBtn || !demoVideo) return;
     const muted = demoVideo.muted;
-    unmuteBtn.textContent = muted ? '🔇 Unmute Audio' : '🔊 Sound On';
+    unmuteBtn.textContent = muted ? 'Unmute Audio' : 'Sound On';
+    unmuteBtn.setAttribute('aria-pressed', String(!muted));
     unmuteBtn.classList.toggle('unmuted', !muted);
   }
+  syncUnmuteBtn();
+
   unmuteBtn?.addEventListener('click', () => {
     if (!demoVideo) return;
     demoVideo.muted = !demoVideo.muted;
@@ -82,6 +58,20 @@
     syncUnmuteBtn();
   });
   demoVideo?.addEventListener('volumechange', syncUnmuteBtn);
+
+  function syncCaptionTrack(vttSrc) {
+    if (!demoVideo || !demoTrack) return;
+    const textTrack = demoVideo.textTracks && demoVideo.textTracks[0];
+    if (vttSrc) {
+      demoTrack.src = vttSrc;
+      demoTrack.default = true;
+      if (textTrack) textTrack.mode = 'showing';
+    } else {
+      demoTrack.removeAttribute('src');
+      demoTrack.default = false;
+      if (textTrack) textTrack.mode = 'disabled';
+    }
+  }
 
   document.querySelectorAll('.stage-tab').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -98,6 +88,7 @@
       demoVideo.poster = d.poster;
       const srcEl = demoVideo.querySelector('source');
       if (srcEl) srcEl.src = d.src;
+      syncCaptionTrack(d.vtt || '');
       demoVideo.load();
       demoVideo.play().catch(() => {});
       syncUnmuteBtn();
@@ -109,7 +100,7 @@
   const AGENTS = {
     agy: {
       title: 'Antigravity (Gemini) — Native Plugin + OAuth MCP',
-      desc: 'Symlink or clone WorldBuilder into your plugins folder. Antigravity automatically discovers plugin.json, all 15 skills, and mcp_config.json (fal.ai browser OAuth — no API key needed).',
+      desc: 'Symlink or clone WorldBuilder into your plugins folder. Antigravity automatically discovers plugin.json, all 15 skills, and mcp_config.json (fal.ai browser OAuth—no API key needed).',
       code: `git clone https://github.com/gofastercloud/worldbuilder.git ~/worldbuilder\nln -s ~/worldbuilder ~/.gemini/config/plugins/worldbuilder`,
       note: 'Open Customizations → WorldBuilder to sign in to fal.ai via OAuth, then ask Antigravity to start a world or illustrate an entity.',
     },
@@ -155,9 +146,7 @@
     });
     wrap.append(pre, copy);
     const note = document.createElement('p');
-    note.style.marginTop = '12px';
-    note.style.marginBottom = '0';
-    note.style.fontSize = '13.5px';
+    note.className = 'agent-note';
     note.textContent = a.note;
     agentPanel.append(h3, p, wrap, note);
   }
@@ -174,7 +163,7 @@
   });
   renderAgent('agy');
 
-  // ---- 15 Skills Grid
+  // ---- 15 Skills Index
   const SKILLS = [
     ['worldbuilding', 'Core contract, causal procedure, routing table & magic gate'],
     ['world-wizard', 'Guided or YOLO world creation, validated stage by stage'],
@@ -196,14 +185,14 @@
   const skillsGrid = document.getElementById('skills-grid');
   if (skillsGrid) {
     SKILLS.forEach(([name, desc]) => {
-      const card = document.createElement('div');
-      card.className = 'skill-pill';
+      const item = document.createElement('div');
+      item.className = 'skill-item';
       const st = document.createElement('strong');
       st.textContent = name;
       const sp = document.createElement('span');
       sp.textContent = desc;
-      card.append(st, sp);
-      skillsGrid.appendChild(card);
+      item.append(st, sp);
+      skillsGrid.appendChild(item);
     });
   }
 
