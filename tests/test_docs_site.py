@@ -143,3 +143,111 @@ def test_skills_index_has_fifteen_numbered_entries_and_mobile_stacking() -> None
     mobile = _extract_media_block(css, "@media (max-width: 720px)")
     mobile_skill_rule = _extract_rule_body(mobile, ".skill-item")
     assert "grid-template-columns: 36px minmax(0, 1fr)" in mobile_skill_rule
+
+
+def test_art_gallery_renders_monograph_plates_portrait_framing_and_no_pills() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    css = STYLES_CSS.read_text(encoding="utf-8")
+
+    art_match = re.search(r'<section[^>]*id="art"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert art_match is not None
+    art_html = art_match.group(1)
+
+    collector = _TagCollector()
+    collector.feed(art_html)
+
+    buttons = [
+        attrs
+        for tag, attrs, _ in collector.tags
+        if tag == "button" and "art-plate-btn" in (attrs.get("class") or "").split()
+    ]
+    assert len(buttons) == 4
+    expected_assets = [
+        "assets/art/seren-voss.jpg",
+        "assets/art/meridian-station.jpg",
+        "assets/art/lattice-systems-corp.jpg",
+        "assets/art/ai-wars.jpg",
+    ]
+    assert [attrs.get("data-full") for attrs in buttons] == expected_assets
+    for attrs in buttons:
+        assert attrs.get("type") == "button"
+        assert attrs.get("data-title")
+        assert attrs.get("data-meta")
+        assert attrs.get("aria-label")
+
+    figures = [
+        attrs
+        for tag, attrs, _ in collector.tags
+        if tag == "figure" and "art-plate" in (attrs.get("class") or "").split()
+    ]
+    assert len(figures) == 4
+    assert 'class="art-card' not in art_html
+    assert 'class="card' not in art_html
+    assert "pill" not in art_html.lower()
+    assert "border-radius: 999" not in css
+
+    portrait_rule = _extract_rule_body(css, ".art-frame.portrait img")
+    assert "object-position: center 15%" in portrait_rule
+
+    meta_rule = _extract_rule_body(css, ".art-meta")
+    assert "border-bottom: 1px solid var(--hairline)" in meta_rule
+
+
+def test_cost_ledger_cta_and_footer_use_archival_hairline_framing() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    css = STYLES_CSS.read_text(encoding="utf-8")
+
+    art_match = re.search(r'<section[^>]*id="art"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert art_match is not None
+    art_html = art_match.group(1)
+
+    assert "output/art-usage.yaml" in art_html
+    assert 'class="usage-ledger"' in art_html
+    assert 'class="ledger-table"' in art_html
+    assert 'class="ledger-pre"' in art_html
+    for expected in ("seren-voss", "meridian-station", "lattice-systems-corp", "ai-wars", "$0.009043 USD", "3.0146 MP"):
+        assert expected in art_html
+
+    ledger_rule = _extract_rule_body(css, ".usage-ledger")
+    assert "border: 1px solid var(--hairline)" in ledger_rule
+
+    cta_match = re.search(r'<section[^>]*id="explore"[^>]*>(.*?)</section>', html, re.DOTALL)
+    assert cta_match is not None
+    cta_html = cta_match.group(1)
+    assert 'class="card' not in cta_html
+    assert 'href="viewer.html"' in cta_html
+    assert 'href="https://github.com/gofastercloud/worldbuilder"' in cta_html
+
+    footer_match = re.search(r"<footer[^>]*>(.*?)</footer>", html, re.DOTALL)
+    assert footer_match is not None
+    footer_html = footer_match.group(1)
+    assert 'href="viewer.html"' in footer_html
+    assert 'href="https://github.com/gofastercloud/worldbuilder"' in footer_html
+
+
+def test_accessible_lightbox_focus_return_and_reduced_motion() -> None:
+    html = INDEX_HTML.read_text(encoding="utf-8")
+    css = STYLES_CSS.read_text(encoding="utf-8")
+    js = APP_JS.read_text(encoding="utf-8")
+
+    lb_match = re.search(r'<div[^>]*id="lightbox"[^>]*>(.*?)</div>\s*<script', html, re.DOTALL)
+    assert lb_match is not None
+    lb_block = lb_match.group(0)
+    assert 'role="dialog"' in lb_block
+    assert 'aria-modal="true"' in lb_block
+    assert 'aria-labelledby="lb-title"' in lb_block
+    assert 'aria-describedby="lb-sub"' in lb_block
+    assert "hidden" in lb_block
+
+    assert ".art-plate-btn" in js
+    assert "lastTrigger" in js
+    assert "lastTrigger.focus()" in js or "triggerToFocus.focus()" in js
+    assert "lbClose?.focus()" in js
+    assert "lb.hidden" in js
+    assert "Escape" in js
+    assert "prefers-reduced-motion: reduce" in js
+
+    reduced_motion = _extract_media_block(css, "@media (prefers-reduced-motion: reduce)")
+    assert "animation: none !important" in reduced_motion or "animation-duration" in reduced_motion
+    assert "transition: none !important" in reduced_motion or "transition-duration" in reduced_motion
+    assert "scroll-behavior: auto !important" in reduced_motion
