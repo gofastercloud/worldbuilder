@@ -938,7 +938,17 @@ code {
   }
   .section { padding: 44px 0; }
   .pillar { padding: 22px 18px 24px; }
-  .agent-tab { padding: 11px 12px 10px; }
+  .agent-tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  .agent-tabs::-webkit-scrollbar { display: none; }
+  .agent-tab {
+    padding: 11px 12px 10px;
+    margin-bottom: 0;
+  }
   .agent-panel { padding: 20px 0; }
   .agent-ledger .code-block { padding: 14px; }
   .skill-item {
