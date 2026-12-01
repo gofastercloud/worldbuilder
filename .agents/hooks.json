@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I .agents/agy_hooks.py pretool-command",
+            "command": "python3 -I ./agy_hooks.py pretool-command",
             "timeout": 10
           }
         ]
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I .agents/agy_hooks.py pretool-read",
+            "command": "python3 -I ./agy_hooks.py pretool-read",
             "timeout": 10
           }
         ]
@@ -29,7 +29,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -I .agents/agy_hooks.py posttool",
+            "command": "python3 -I ./agy_hooks.py posttool",
             "timeout": 15
           }
         ]
@@ -38,7 +38,7 @@
     "PreInvocation": [
       {
         "type": "command",
-        "command": "python3 -I .agents/agy_hooks.py preinvocation",
+        "command": "python3 -I ./agy_hooks.py preinvocation",
         "timeout": 10
       }
     ]
