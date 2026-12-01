@@ -123,7 +123,7 @@ if hotspots:
         lambda hotspot: agent(  # type: ignore[name-defined]  # noqa: F821
             _hotspot_prompt(hotspot, DAYS, PROJECT),
             role="scout",
-            model="inherit",
+            model="flash",
             schema=ARCHITECT_HOTSPOT_SCHEMA,
         ),
     )
