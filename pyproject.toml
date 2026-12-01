@@ -19,7 +19,7 @@ testpaths = ["tests"]
 [tool.ruff]
 line-length = 120
 target-version = "py39"
-extend-exclude = ["skills/world-validate/scripts/vendor"]
+extend-exclude = ["skills/world-validate/scripts/vendor", ".agents"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]

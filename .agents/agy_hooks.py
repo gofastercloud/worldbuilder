@@ -66,7 +66,8 @@ _TRIM_BARE_COMMANDS = frozenset({"ruff", "pyright", "ty"})
 _TRIM_UV_RUN_COMMANDS = frozenset({"pytest", "ruff", "pyright", "ty"})
 _TRIM_GIT_SUBCOMMANDS = frozenset({"diff", "status", "log", "show"})
 _WORKTREE_MARKER_RE = re.compile(
-    r"(?:^|/)(?:\.gemini/antigravity/worktrees|\.claude/worktrees|\.worktrees)(?:/|$)|(?:^|/)subagent-"
+    r"(?:^|/)(?:\.gemini/antigravity/worktrees|\.claude/worktrees|\.worktrees)(?:/|$)"
+    r"|(?:^|/)\.ws/t-\d+(?:/|$)|(?:^|/)subagent-"
 )
 
 
@@ -85,6 +86,19 @@ def _load_sibling(name: str, filename: str) -> ModuleType:
 
 gtq = _load_sibling("gtq", "gtq.py")
 repomap = _load_sibling("repomap", "repomap.py")
+
+
+def _load_optional_sibling(name: str, filename: str) -> ModuleType | None:
+    path = HERE / filename
+    if not path.is_file():
+        return None
+    try:
+        return _load_sibling(name, filename)
+    except Exception:
+        return None
+
+
+board = _load_optional_sibling("board", "board.py")
 
 
 def _env_int(name: str, default: int) -> int:
@@ -378,7 +392,7 @@ def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
         }
 
     if is_agy_subagent(data):
-        reason = gtq.subagent_tool_denial("Bash", {"command": cmd})
+        reason = gtq.subagent_tool_denial("Bash", {"command": cmd}, project)
     else:
         reason = _main_bash_denial(cmd, project)
 
@@ -812,7 +826,7 @@ def handle_posttool_read(data: dict[str, object]) -> dict[str, object]:
     return {}
 
 
-_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees)/[^/]+/(.+)$")
+_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees|\.ws)/[^/]+/(.+)$")
 
 
 def _project_roots(project: Path) -> tuple[Path, ...]:
@@ -1386,6 +1400,19 @@ def handle_preinvocation(data: dict[str, object]) -> dict[str, object]:
         )
         with suppress(OSError):
             gtq._write_atomic(agency, filename, payload)
+
+    if board is not None and state_key.startswith("ticket-"):
+        raw_model = data.get("model") or data.get("modelName") or ""
+        model_name = raw_model if isinstance(raw_model, str) else ""
+        with suppress(Exception):
+            board.record_event(
+                repo_slug=board.detect_repo_slug(project),
+                ticket=state_key.removeprefix("ticket-"),
+                event="implementing",
+                harness="agy",
+                model=model_name,
+                turns=turns,
+            )
 
     if turns >= stop_threshold:
         return {

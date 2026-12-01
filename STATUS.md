@@ -1,19 +1,20 @@
-# Status (Spec #43 complete — 2026-12-02 01:20 AEST)
+# Status (Post-Spec #117 harness tidy — 2026-12-02)
 
 ## Goal
-Spec #43: Overhaul GitHub Pages site (`docs/index.html`, `docs/styles.css`, `docs/app.js`) in the **Observatory / Deep Ink Monograph** direction — **completed and closed**.
+Repository tidied after upgrading to the latest `groundhog-agency` (Spec #117) harness (`claude`, `antigravity`, `codex` in parity).
 
 ## Completed
-- **#44** (PR #52): Monograph design system (`#111110` / `#181715` / `#F3EFE6` / `#A9A295` / `#C8A96E`), Newsreader + JetBrains Mono scale, scroll-reactive header, and edge-to-edge video hero with synced WebVTT captions.
-- **#45** (PR #53): 1px hairline 4-pillar editorial grid, ARIA/keyboard multi-agent install ledger, and 15-skill typographic index (`tests/test_docs_site.py` + Playwright desktop/mobile QA).
-- **#46** (PR #54): Gallery-plate fal.ai artwork showcase, archival audio/map ledger, accessible lightbox, reduced-motion sync, and full Playwright QA (`docs/viewer.html` untouched).
-- Closed Spec `#43` and ran `agency-retro` (`4` entries added to `~/.agency-kb`; `make verify` green: `ruff`, `211` pytest, `138` Lattice entities).
+- **Spec #43** (PRs #52, #53, #54): Observatory / Deep Ink Monograph overhaul of GitHub Pages site (`docs/index.html`, `docs/styles.css`, `docs/app.js`) completed and closed.
+- **Harness upgrade (Spec #117)**: `install.py --check` reports `ok: no drift (claude, antigravity, codex)`; `.ws/` excluded in `.git/info/exclude`; zero extra worktrees; `.claude/settings.groundhog-agency.json` absent.
+- **Workspace hygiene**: `main` synced with `origin/main` (`a8e9c68`); zero open issues; zero open agent PRs.
 
 ## In flight
 - None.
 
 ## Waiting on you
-- Nothing — backlog is drained (`0` open issues, `0` open agent PRs). Note: local uncommitted edits exist in `.agents/agy_hooks.py`, `.agents/hooks.json`, `.agents/skills/handoff/SKILL.md`, and `STATUS.md` from harness/session state.
+- Ship protected-path harness updates (`.agents/*`, `AGENTS.md`, `STATUS.md`) via branch + PR + squash-merge on `main`.
+- Review or triage 13 open non-agent PRs: external PR `#18` (`perf: use libyaml's CSafeLoader`) and 12 Dependabot PRs (`#1`, `#3`, `#5`, `#6`, `#9`, `#10`, `#12`–`#17`).
+- Decide whether to keep or delete unmerged local branch `agent/implementer/fix-pages-configure-sha` (`14cd80b`).
 
 ## Next
-- Run `/spec <idea>` for the next feature, or preview `docs/index.html` locally / on GitHub Pages.
+- Commit and merge the protected-path harness sync PR, then run `/spec <idea>` for the next feature.
