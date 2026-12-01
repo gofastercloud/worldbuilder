@@ -66,6 +66,7 @@ _CONTROL_FLOW_KEYWORDS = frozenset(
     }
 )
 _CHARS_PER_TOKEN = 4
+MAX_SYMBOLS_PER_FILE = 8
 
 # --- Regex patterns for non-Python languages ---
 
@@ -465,36 +466,56 @@ def list_repo_files(repo_root: Path) -> list[str]:
     return filtered
 
 
-def _format_file_entry(rel: str, spans: list[SymbolSpan]) -> str:
+def _format_file_entry(
+    rel: str,
+    spans: list[SymbolSpan],
+    *,
+    max_symbols: int | None = MAX_SYMBOLS_PER_FILE,
+) -> str:
     if not spans:
         return rel
+    if max_symbols is not None and max_symbols > 0 and len(spans) > max_symbols:
+        shown = ", ".join(s.format() for s in spans[:max_symbols])
+        return f"{rel}: {shown}, +{len(spans) - max_symbols}"
     return f"{rel}: {', '.join(s.format() for s in spans)}"
 
 
-def _fit_entry_to_chars(rel: str, spans: list[SymbolSpan], max_chars: int) -> str | None:
+def _fit_entry_to_chars(
+    rel: str,
+    spans: list[SymbolSpan],
+    max_chars: int,
+    *,
+    max_symbols: int | None = MAX_SYMBOLS_PER_FILE,
+) -> str | None:
     if max_chars < len(rel):
         return None
-    full = _format_file_entry(rel, spans)
+    full = _format_file_entry(rel, spans, max_symbols=max_symbols)
     if len(full) <= max_chars:
         return full
     if not spans:
         return rel
 
+    capped_spans = (
+        spans[:max_symbols]
+        if max_symbols is not None and max_symbols > 0 and len(spans) > max_symbols
+        else spans
+    )
     prefix = f"{rel}: "
-    suffix = ", ..."
-    if len(prefix) + len(spans[0].format()) + len(suffix) > max_chars:
-        return rel
-
     parts: list[str] = []
     used = len(prefix)
-    for span in spans:
+    for idx, span in enumerate(capped_spans):
         piece = span.format()
         sep = ", " if parts else ""
+        omitted_after = len(spans) - (idx + 1)
+        suffix = f", +{omitted_after}" if omitted_after > 0 else ""
         if used + len(sep) + len(piece) + len(suffix) > max_chars:
             break
         parts.append(sep + piece)
         used += len(sep) + len(piece)
-    return prefix + "".join(parts) + suffix
+    if not parts:
+        return rel
+    omitted = len(spans) - len(parts)
+    return prefix + "".join(parts) + (f", +{omitted}" if omitted > 0 else "")
 
 
 def _build_map_body(repo_root: Path, budget: int) -> str:
@@ -758,7 +779,9 @@ def pack_ticket(
             continue
         if safe.is_file() and not safe.is_symlink():
             spans = extract_outline(safe)
-            outline_lines.append(_format_file_entry(rel, spans) if spans else f"{rel}: (no symbols)")
+            outline_lines.append(
+                _format_file_entry(rel, spans, max_symbols=None) if spans else f"{rel}: (no symbols)"
+            )
         else:
             outline_lines.append(f"{rel}: (new file)")
 

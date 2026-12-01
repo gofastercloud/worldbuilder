@@ -255,7 +255,8 @@ def find_rebuilds(reqs: list[Request], min_tokens: int = 20_000) -> list[Rebuild
     """Requests that re-wrote most of the previous context instead of reading it."""
     out: list[Rebuild] = []
     ordered = sorted(reqs, key=lambda r: r.ts)
-    for prev, cur in zip(ordered, ordered[1:]):  # pairwise needs 3.10
+    for idx in range(len(ordered) - 1):  # pairwise needs 3.10
+        prev, cur = ordered[idx], ordered[idx + 1]
         written = cur.w5 + cur.w1h
         if written < min_tokens or prev.ctx == 0:
             continue
@@ -321,17 +322,99 @@ def csv_safe(value: object) -> object:
     return value
 
 
+EVENTS_FILE = "events.jsonl"
+
+
+def agency_root(project: Path) -> Path:
+    """Resolve the repository root that owns ``.agency/``.
+
+    Inside a linked git worktree, resolves to the parent of ``git rev-parse --git-common-dir``
+    so worktrees share the primary repository's ``.agency/`` directory. Falls back cleanly
+    to ``project`` when not in a git repository or if ``git`` is unavailable.
+    """
+    try:
+        resolved = project.resolve()
+    except OSError:
+        return project
+    if not resolved.is_dir():
+        return project
+    try:
+        proc = subprocess.Popen(
+            ["git", "-C", str(resolved), "rev-parse", "--git-common-dir"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        out, _ = proc.communicate(timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return project
+    if proc.returncode != 0:
+        return project
+    raw = out.strip()
+    if not raw:
+        return project
+    common = Path(raw)
+    if not common.is_absolute():
+        common = resolved / common
+    try:
+        common_resolved = common.resolve()
+    except OSError:
+        return project
+    if common_resolved.name == ".git" and common_resolved.parent.is_dir():
+        return common_resolved.parent
+    return project
+
+
+def existing_agency_dir(project: Path) -> Path | None:
+    """Return ``<agency_root>/.agency`` if it already exists safely, without creating it."""
+    root = agency_root(project)
+    d = root / ".agency"
+    try:
+        if d.is_symlink() or not d.is_dir():
+            return None
+        if d.resolve().parent != root.resolve():
+            return None
+    except OSError:
+        return None
+    return d
+
+
 def agency_dir(project: Path) -> Path | None:
-    """`<project>/.agency`, created 0700. None if it is a symlink or escapes the project."""
-    d = project / ".agency"
+    """`<agency_root>/.agency`, created 0700. None if it is a symlink or escapes the root."""
+    root = agency_root(project)
+    d = root / ".agency"
     if d.is_symlink():
         return None
     d.mkdir(mode=0o700, exist_ok=True)
-    if d.resolve().parent != project.resolve():
+    if d.resolve().parent != root.resolve():
         return None
     if d.stat().st_mode & 0o077:
         os.chmod(d, 0o700)
     return d
+
+
+def append_event(project: Path, event: str, **fields: object) -> bool:
+    """Best-effort append of one JSONL telemetry event to ``.agency/events.jsonl``."""
+    try:
+        d = agency_dir(project)
+        if d is None:
+            return False
+        path = d / EVENTS_FILE
+        if path.is_symlink():
+            return False
+        record: dict[str, object] = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "event": event,
+            **fields,
+        }
+        line = json.dumps(record, separators=(",", ":")) + "\n"
+        flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(line)
+        return True
+    except Exception:
+        return False
 
 
 def append_ledger(ledger: Path, rows: Iterable[dict[str, object]]) -> int:
@@ -690,7 +773,7 @@ def usage_windows(rate_limits: object, now: float) -> list[Window]:
 
 def _state_path(project: Path, name: str) -> Path | None:
     """Path of a state file in .agency, None if absent; raises if it has been tampered with."""
-    d = project / ".agency"
+    d = agency_root(project) / ".agency"
     if d.is_symlink() or (d.exists() and not d.is_dir()):
         raise UsageStateError(".agency is not a plain directory")
     p = d / name
@@ -1264,14 +1347,18 @@ def print_report(rows: list[dict[str, object]], by: str, top: int) -> None:
 def cmd_report(args: argparse.Namespace) -> int:
     since = time.time() - args.days * 86400 if args.days else 0.0
     if args.ledger:
+        ledger_path = Path(args.ledger)
+        if args.project and not ledger_path.is_absolute():
+            ledger_path = Path(args.project).resolve() / ledger_path
         rows: list[dict[str, object]] = [
-            dict(r) for r in read_ledger(Path(args.ledger)) if _ts(r.get("ended_at")) >= since
+            dict(r) for r in read_ledger(ledger_path) if _ts(r.get("ended_at")) >= since
         ]
     else:
         if args.all:
             paths = sorted(PROJECTS_DIR.glob("*/*.jsonl"))
         else:
-            paths = sorted(project_dir_for(args.cwd).glob("*.jsonl"))
+            project = str(Path(args.project).resolve()) if args.project else args.cwd
+            paths = sorted(project_dir_for(project).glob("*.jsonl"))
         rows = report_rows_from_transcripts(paths, since)
     if not rows:
         print("no usage found", file=sys.stderr)
@@ -1289,8 +1376,6 @@ def append_verdict(project: Path, *, ticket: str, attempt: int, result: str, rea
     if d is None:
         return None
     verdicts = d / "verdicts.csv"
-    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(verdicts, flags, 0o600)
     row = {
         "recorded_at": datetime.now().isoformat(timespec="seconds"),
         "ticket": csv_safe(ticket.lstrip("#")),
@@ -1298,20 +1383,94 @@ def append_verdict(project: Path, *, ticket: str, attempt: int, result: str, rea
         "result": result.upper(),
         "reason": csv_safe(reason.replace("\n", " ").strip()[:240]),
     }
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(verdicts, flags, 0o600)
+    try:
+        size = os.fstat(fd).st_size
+        needs_newline = False
+        if size > 0:
+            os.lseek(fd, -1, os.SEEK_END)
+            needs_newline = os.read(fd, 1) != b"\n"
+    except BaseException:
+        os.close(fd)
+        raise
     with os.fdopen(fd, "a", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=VERDICT_FIELDS)
-        if os.fstat(fd).st_size == 0:
+        if size == 0:
             w.writeheader()
+        elif needs_newline:
+            fh.write("\n")
         w.writerow(row)
     return verdicts
 
 
 def read_verdicts(project: Path) -> list[dict[str, str]]:
-    p = project / ".agency" / "verdicts.csv"
+    d = existing_agency_dir(project)
+    if d is None:
+        return []
+    p = d / "verdicts.csv"
     if not p.is_file() or p.is_symlink():
         return []
     with p.open(newline="", encoding="utf-8", errors="replace") as fh:
         return [r for r in csv.DictReader(fh) if r.get("ticket") and r.get("ticket") != "ticket"]
+
+
+def _events_file(project: Path) -> Path | None:
+    d = existing_agency_dir(project)
+    if d is None:
+        return None
+    p = d / EVENTS_FILE
+    if not p.is_file() or p.is_symlink():
+        return None
+    return p
+
+
+def read_events(project: Path) -> list[dict[str, object]]:
+    """Read valid JSON object records from ``.agency/events.jsonl`` (skipping malformed lines)."""
+    p = _events_file(project)
+    if p is None:
+        return []
+    records: list[dict[str, object]] = []
+    try:
+        with p.open(encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    parsed = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(parsed, dict) and isinstance(parsed.get("event"), str):
+                    records.append(parsed)
+    except OSError:
+        return []
+    return records
+
+
+def _summarize_events(events: Iterable[dict[str, object]]) -> dict[str, object]:
+    counts: dict[str, int] = defaultdict(int)
+    saved_chars = 0
+    for rec in events:
+        ev = str(rec["event"])
+        counts[ev] += 1
+        raw_saved = rec.get("saved_chars")
+        if isinstance(raw_saved, (int, float)) and not isinstance(raw_saved, bool) and raw_saved > 0:
+            saved_chars += int(raw_saved)
+    return {
+        "events": dict(sorted(counts.items())),
+        "total_events": sum(counts.values()),
+        "saved_chars": saved_chars,
+    }
+
+
+def _format_hook_savings(savings: dict[str, object]) -> str:
+    events = savings.get("events")
+    counts = events if isinstance(events, dict) else {}
+    saved_chars = int(savings.get("saved_chars") or 0)  # type: ignore[arg-type]
+    parts = [f"{k}={v}" for k, v in counts.items()]
+    counts_str = ", ".join(parts) if parts else "none"
+    return f"Hook savings:       {counts_str}; saved_chars={saved_chars}"
 
 
 def compute_metrics(project: Path) -> dict[str, object]:
@@ -1332,7 +1491,8 @@ def compute_metrics(project: Path) -> dict[str, object]:
             retry_pass += 1
         else:
             escalated += 1
-    ledger_rows = read_ledger(project / ".agency" / "ledger.csv")
+    d = existing_agency_dir(project)
+    ledger_rows = read_ledger(d / "ledger.csv") if d is not None else []
     ticket_usd: dict[str, float] = defaultdict(float)
     for r in ledger_rows:
         t = str(r.get("ticket") or "").strip()
@@ -1340,7 +1500,7 @@ def compute_metrics(project: Path) -> dict[str, object]:
             ticket_usd[t] += _num(r.get("usd"))
     passed_tickets = first_pass + retry_pass
     avg_usd = (sum(ticket_usd.values()) / len(ticket_usd)) if ticket_usd else None
-    return {
+    result: dict[str, object] = {
         "tickets_reviewed": total,
         "first_pass": first_pass,
         "retry_pass": retry_pass,
@@ -1349,6 +1509,9 @@ def compute_metrics(project: Path) -> dict[str, object]:
         "passed_tickets": passed_tickets,
         "avg_usd_per_ticket": round(avg_usd, 4) if avg_usd is not None else None,
     }
+    if _events_file(project) is not None:
+        result["hook_savings"] = _summarize_events(read_events(project))
+    return result
 
 
 def cmd_verdict(args: argparse.Namespace) -> int:
@@ -1369,8 +1532,11 @@ def cmd_metrics(args: argparse.Namespace) -> int:
         print(json.dumps(m, indent=2))
         return 0
     total = int(m["tickets_reviewed"])  # type: ignore[arg-type]
+    savings = m.get("hook_savings")
     if total == 0:
         print("No reviewer verdicts recorded yet (.agency/verdicts.csv).")
+        if isinstance(savings, dict):
+            print(_format_hook_savings(savings))
         return 0
     rate = float(m["first_pass_rate"] or 0.0)  # type: ignore[arg-type]
     print(f"Tickets reviewed:   {total}")
@@ -1379,6 +1545,8 @@ def cmd_metrics(args: argparse.Namespace) -> int:
     print(f"Escalated (human):  {m['escalated']}")
     if m["avg_usd_per_ticket"] is not None:
         print(f"Avg USD / ticket:   ${float(m['avg_usd_per_ticket']):.2f} (API list prices)")  # type: ignore[arg-type]
+    if isinstance(savings, dict):
+        print(_format_hook_savings(savings))
     return 0
 
 
@@ -1431,6 +1599,7 @@ def _main(argv: list[str]) -> int:
     rp.add_argument("--days", type=float, default=0, help="only the last N days")
     rp.add_argument("--top", type=int, default=20)
     rp.add_argument("--cwd", default=os.getcwd(), help="project whose transcripts to read")
+    rp.add_argument("--project", help="project path to scope reporting to (overrides --cwd)")
     rp.add_argument("--all", action="store_true", help="every project under ~/.claude/projects")
     rp.add_argument("--ledger", help="report from a ledger CSV instead of transcripts")
     rp.set_defaults(fn=cmd_report)
