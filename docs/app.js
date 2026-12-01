@@ -119,49 +119,133 @@
   };
 
   const agentPanel = document.getElementById('agent-panel');
+  const agentTabs = Array.from(document.querySelectorAll('.agent-tab'));
+  let copyTimer = null;
+
+  async function copyCommand(text) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {
+        // Fall through to execCommand fallback
+      }
+    }
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try {
+      ok = document.execCommand('copy');
+    } catch {
+      ok = false;
+    }
+    ta.remove();
+    return ok;
+  }
+
   function renderAgent(key) {
     const a = AGENTS[key];
     if (!a || !agentPanel) return;
     agentPanel.innerHTML = '';
+
+    const head = document.createElement('div');
+    head.className = 'agent-panel-head';
     const h3 = document.createElement('h3');
     h3.textContent = a.title;
     const p = document.createElement('p');
     p.textContent = a.desc;
+    head.append(h3, p);
+
     const wrap = document.createElement('div');
     wrap.className = 'code-wrap';
+
+    const bar = document.createElement('div');
+    bar.className = 'code-header';
+    const label = document.createElement('span');
+    label.className = 'code-label';
+    label.textContent = 'Shell';
+
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'copy-btn';
+    copy.textContent = 'Copy';
+
+    const status = document.createElement('span');
+    status.className = 'sr-only';
+    status.setAttribute('role', 'status');
+    status.setAttribute('aria-live', 'polite');
+
+    bar.append(label, copy, status);
+
     const pre = document.createElement('pre');
     pre.className = 'code-block';
     const code = document.createElement('code');
     code.textContent = a.code;
     pre.appendChild(code);
-    const copy = document.createElement('button');
-    copy.type = 'button';
-    copy.className = 'copy-btn';
-    copy.textContent = 'Copy';
-    copy.addEventListener('click', () => {
-      navigator.clipboard?.writeText(a.code).then(() => {
-        copy.textContent = 'Copied!';
-        setTimeout(() => { copy.textContent = 'Copy'; }, 1400);
-      });
+
+    copy.addEventListener('click', async () => {
+      const ok = await copyCommand(a.code);
+      clearTimeout(copyTimer);
+      copy.textContent = ok ? 'Copied!' : 'Copy failed';
+      copy.classList.toggle('is-copied', ok);
+      status.textContent = ok
+        ? `Copied ${a.title} install command to clipboard.`
+        : 'Copy failed; select the command text manually.';
+      copyTimer = setTimeout(() => {
+        copy.textContent = 'Copy';
+        copy.classList.remove('is-copied');
+        status.textContent = '';
+      }, 1600);
     });
-    wrap.append(pre, copy);
+
+    wrap.append(bar, pre);
     const note = document.createElement('p');
     note.className = 'agent-note';
     note.textContent = a.note;
-    agentPanel.append(h3, p, wrap, note);
+    agentPanel.append(head, wrap, note);
   }
 
-  document.querySelectorAll('.agent-tab').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.agent-tab').forEach((b) => {
-        const on = b === btn;
-        b.classList.toggle('active', on);
-        b.setAttribute('aria-selected', String(on));
-      });
-      renderAgent(btn.dataset.agent);
+  function activateAgent(key, focusTab = false) {
+    const target = agentTabs.find((t) => t.dataset.agent === key);
+    if (!target) return;
+    agentTabs.forEach((btn) => {
+      const on = btn === target;
+      btn.classList.toggle('active', on);
+      btn.setAttribute('aria-selected', String(on));
+      btn.setAttribute('tabindex', on ? '0' : '-1');
+    });
+    if (agentPanel && target.id) {
+      agentPanel.setAttribute('aria-labelledby', target.id);
+    }
+    renderAgent(key);
+    if (focusTab) target.focus();
+  }
+
+  agentTabs.forEach((btn, idx) => {
+    btn.addEventListener('click', () => activateAgent(btn.dataset.agent));
+    btn.addEventListener('keydown', (e) => {
+      let nextIdx = null;
+      if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+        nextIdx = (idx + 1) % agentTabs.length;
+      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+        nextIdx = (idx - 1 + agentTabs.length) % agentTabs.length;
+      } else if (e.key === 'Home') {
+        nextIdx = 0;
+      } else if (e.key === 'End') {
+        nextIdx = agentTabs.length - 1;
+      }
+      if (nextIdx !== null) {
+        e.preventDefault();
+        activateAgent(agentTabs[nextIdx].dataset.agent, true);
+      }
     });
   });
-  renderAgent('agy');
+  activateAgent('agy');
 
   // ---- 15 Skills Index
   const SKILLS = [
@@ -184,14 +268,19 @@
 
   const skillsGrid = document.getElementById('skills-grid');
   if (skillsGrid) {
-    SKILLS.forEach(([name, desc]) => {
-      const item = document.createElement('div');
+    SKILLS.forEach(([name, desc], idx) => {
+      const item = document.createElement('li');
       item.className = 'skill-item';
-      const st = document.createElement('strong');
-      st.textContent = name;
+      const num = document.createElement('span');
+      num.className = 'skill-num';
+      num.textContent = String(idx + 1).padStart(2, '0');
+      const slug = document.createElement('strong');
+      slug.className = 'skill-slug';
+      slug.textContent = name;
       const sp = document.createElement('span');
+      sp.className = 'skill-desc';
       sp.textContent = desc;
-      item.append(st, sp);
+      item.append(num, slug, sp);
       skillsGrid.appendChild(item);
     });
   }
