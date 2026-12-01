@@ -3,7 +3,7 @@ name: handoff
 description: Write STATUS.md so a fresh session can continue, then hand over. Use at the end of a work block, after a batch, or when the context guard says so.
 ---
 
-Rewrite `STATUS.md` (at most 40 lines; replace stale content, don't append) with exactly these sections:
+Rewrite `STATUS.md` (at most 40 lines; replace stale content, don't append; use repo-relative paths or `~/` — never write absolute home-directory paths) with exactly these sections:
 
 ```
 # Status (<date> <time>)

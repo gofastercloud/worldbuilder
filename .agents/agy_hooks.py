@@ -3,8 +3,10 @@
 
 Implements Antigravity's camelCase stdin/stdout JSON contract for:
   pretool-command  PreToolUse on run_command: safety guards + trim.py overwrite wrapping
-  pretool-read     PreToolUse on read_file: deny unbounded reads >250 lines with repomap outline
+  pretool-read     PreToolUse on read_file: deny credential, unbounded >250-line, or duplicate reads (read-only)
+  pretool-write    PreToolUse on edit_file|write_file: deny credential and protected-path writes
   posttool         PostToolUse on edit_file|write_file: fast ruff check --fix + ruff format
+  posttool-read    PostToolUse on read_file: record read_file deduplication state
   preinvocation    PreInvocation: turn circuit breaker + context, cold-resume, and model-switch guards
   pretool          Generic PreToolUse dispatcher routing by toolCall.name
 
@@ -20,6 +22,7 @@ if sys.version_info < (3, 9):  # noqa: UP036 (hooks may run on any python3 on PA
     sys.exit(0)
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -59,6 +62,9 @@ _MAX_RUFF_CHARS = 1500
 
 _SHELL_OPERATORS = frozenset({";", "|", "||", "&", "&&", ">", ">>", "<", "<<", "(", ")"})
 _GIT_VAL_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix"})
+_TRIM_BARE_COMMANDS = frozenset({"ruff", "pyright", "ty"})
+_TRIM_UV_RUN_COMMANDS = frozenset({"pytest", "ruff", "pyright", "ty"})
+_TRIM_GIT_SUBCOMMANDS = frozenset({"diff", "status", "log", "show"})
 _WORKTREE_MARKER_RE = re.compile(
     r"(?:^|/)(?:\.gemini/antigravity/worktrees|\.claude/worktrees|\.worktrees)(?:/|$)|(?:^|/)subagent-"
 )
@@ -266,13 +272,22 @@ def _should_wrap_trim(cmd: str) -> bool:
     head = Path(tokens[0]).name
     if head == "pytest" or head.startswith("pytest-"):
         return True
-    if head == "uv" and tokens[1:3] == ["run", "pytest"]:
+    if head in _TRIM_BARE_COMMANDS:
+        return True
+    if (
+        head == "uv"
+        and len(tokens) >= 3
+        and tokens[1] == "run"
+        and Path(tokens[2]).name in _TRIM_UV_RUN_COMMANDS
+    ):
         return True
     if head.startswith("python") and tokens[1:3] == ["-m", "pytest"]:
         return True
     if head == "make" and "verify" in tokens[1:]:
         return True
-    return _git_subcommand(tokens) in {"diff", "status"}
+    if head == "npm" and len(tokens) >= 2 and tokens[1] == "test":
+        return True
+    return _git_subcommand(tokens) in _TRIM_GIT_SUBCOMMANDS
 
 
 def _trim_script_ref(project: Path) -> str:
@@ -280,6 +295,69 @@ def _trim_script_ref(project: Path) -> str:
     with suppress(ValueError):
         return trim_path.relative_to(project).as_posix()
     return str(trim_path)
+
+
+def _git_push_project(segment: str, project: Path) -> Path:
+    """Resolve effective repo directory from leading ``git -C <dir>`` / ``-C<dir>`` flags."""
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return project
+    git_idx = next(
+        (i for i, tok in enumerate(tokens) if Path(tok).name in {"git", "agent-git"}),
+        None,
+    )
+    if git_idx is None:
+        return project
+
+    target = project
+    i = git_idx + 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--":
+            break
+        if tok == "-C":
+            if i + 1 < len(tokens):
+                raw_dir = tokens[i + 1]
+                if raw_dir:
+                    cand = Path(os.path.expanduser(raw_dir))
+                    target = cand if cand.is_absolute() else (target / cand)
+                i += 2
+                continue
+            break
+        if tok.startswith("-C") and len(tok) > 2:
+            cand = Path(os.path.expanduser(tok[2:]))
+            target = cand if cand.is_absolute() else (target / cand)
+            i += 1
+            continue
+        if tok in _GIT_VAL_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        break
+    return target
+
+
+def _main_bash_denial(cmd: str, project: Path) -> str | None:
+    """Run ``gtq.main_tool_denial`` while honouring ``-C <dir>`` on push commands."""
+    if not gtq.GIT_PUSH.search(cmd):
+        return gtq.main_tool_denial("Bash", {"command": cmd}, project)
+    segments = gtq.SEGMENT_SPLIT.split(cmd)
+    if len(segments) == 1:
+        return gtq.main_tool_denial("Bash", {"command": cmd}, _git_push_project(cmd, project))
+    non_push = "\n".join(seg for seg in segments if not gtq.GIT_PUSH.search(seg))
+    if non_push:
+        reason = gtq.main_tool_denial("Bash", {"command": non_push}, project)
+        if reason:
+            return reason
+    for seg in segments:
+        if gtq.GIT_PUSH.search(seg):
+            reason = gtq.main_tool_denial("Bash", {"command": seg}, _git_push_project(seg, project))
+            if reason:
+                return reason
+    return None
 
 
 def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
@@ -302,7 +380,7 @@ def handle_pretool_command(data: dict[str, object]) -> dict[str, object]:
     if is_agy_subagent(data):
         reason = gtq.subagent_tool_denial("Bash", {"command": cmd})
     else:
-        reason = gtq.main_tool_denial("Bash", {"command": cmd}, project)
+        reason = _main_bash_denial(cmd, project)
 
     if reason:
         return {"decision": "deny", "reason": f"groundhog-agency: {reason}"}
@@ -332,10 +410,11 @@ def _path_candidates(raw_path: str, project: Path) -> list[str]:
         norm = os.path.normpath(str(base))
         if norm not in candidates:
             candidates.append(norm)
-        with suppress(OSError, ValueError):
-            real = os.path.realpath(base)
-            if real not in candidates:
-                candidates.append(real)
+        if base.is_absolute():
+            with suppress(OSError, ValueError):
+                real = os.path.realpath(base)
+                if real not in candidates:
+                    candidates.append(real)
     return candidates
 
 
@@ -411,8 +490,7 @@ def _intervals_cover(intervals: list[tuple[int, int | None]], start: int, end: i
     return False
 
 
-def _read_state_records(state_path: Path) -> list[dict[str, object]]:
-    raw = _load_guard_state(state_path)
+def _parse_read_records(raw: dict[str, object]) -> list[dict[str, object]]:
     items = raw.get("records")
     if not isinstance(items, list):
         return []
@@ -443,6 +521,10 @@ def _read_state_records(state_path: Path) -> list[dict[str, object]]:
     return records
 
 
+def _read_state_records(state_path: Path) -> list[dict[str, object]]:
+    return _parse_read_records(_load_guard_state(state_path))
+
+
 def _duplicate_read_reason(raw_path: str, req_start: int, req_end: int | None, is_full_file: bool) -> str:
     if is_full_file:
         return (
@@ -456,7 +538,21 @@ def _duplicate_read_reason(raw_path: str, req_start: int, req_end: int | None, i
     )
 
 
-def _check_and_record_read(
+def _existing_agency_dir(project: Path) -> Path | None:
+    """Return ``<agency_root>/.agency`` if it already exists safely, without creating it."""
+    return gtq.existing_agency_dir(project)
+
+
+def _read_path_key(project: Path, resolved: Path) -> str:
+    """Return a repo-relative path key (or hashed external key) without user home paths."""
+    try:
+        return resolved.relative_to(project.resolve()).as_posix()
+    except ValueError:
+        digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:24]
+        return f"ext:{digest}:{resolved.name}"
+
+
+def _check_duplicate_read(
     data: dict[str, object],
     project: Path,
     *,
@@ -468,27 +564,81 @@ def _check_and_record_read(
     is_full_file: bool,
     line_count: int | None,
 ) -> str | None:
-    agency = _safe_agency_dir(project)
+    """Read-only check whether ``read_file`` is already covered by prior reads."""
+    agency = _existing_agency_dir(project)
     if agency is None:
         return None
 
-    state_file = f"agy-reads-{_conversation_key(data)}.json"
-    state_path = agency / state_file
+    state_path = agency / f"agy-reads-{_conversation_key(data)}.json"
     if _is_symlink_safe(state_path):
         return None
 
-    resolved_path = str(resolved)
     raw_state = _load_guard_state(state_path)
+    if not raw_state:
+        return None
+
     seen_call_ids = _string_list(raw_state.get("seen_call_ids"))
     tool_call_id = _extract_tool_call_id(data)
     if tool_call_id and tool_call_id in seen_call_ids:
         return None
 
-    records = _read_state_records(state_path)
+    path_key = _read_path_key(project, resolved)
+    legacy_path = str(resolved)
+    matching: list[tuple[int, int | None]] = []
+    for rec in _parse_read_records(raw_state):
+        if rec["resolved_path"] in (path_key, legacy_path) and rec["mtime_ns"] == mtime_ns:
+            start_val = rec["start_line"]
+            end_val = rec["end_line"]
+            assert isinstance(start_val, int)
+            assert end_val is None or isinstance(end_val, int)
+            matching.append((start_val, end_val))
+
+    if not matching:
+        return None
+
+    merged = _merge_read_intervals(matching)
+    covered = _intervals_cover(merged, req_start, req_end)
+    if not covered and req_end is None:
+        if line_count is None:
+            line_count = _count_text_lines(resolved)
+        if line_count is not None:
+            covered = _intervals_cover(merged, req_start, max(req_start, line_count))
+    if covered:
+        return _duplicate_read_reason(raw_path, req_start, req_end, is_full_file)
+    return None
+
+
+def _record_read(
+    data: dict[str, object],
+    project: Path,
+    *,
+    resolved: Path,
+    mtime_ns: int,
+    req_start: int,
+    req_end: int | None,
+) -> None:
+    """Atomically record a completed ``read_file`` interval into conversation dedup state."""
+    agency = _safe_agency_dir(project)
+    if agency is None:
+        return
+
+    state_file = f"agy-reads-{_conversation_key(data)}.json"
+    state_path = agency / state_file
+    if _is_symlink_safe(state_path):
+        return
+
+    raw_state = _load_guard_state(state_path)
+    seen_call_ids = _string_list(raw_state.get("seen_call_ids"))
+    tool_call_id = _extract_tool_call_id(data)
+    if tool_call_id and tool_call_id in seen_call_ids:
+        return
+
+    path_key = _read_path_key(project, resolved)
+    legacy_path = str(resolved)
     matching: list[tuple[int, int | None]] = []
     others: list[dict[str, object]] = []
-    for rec in records:
-        if rec["resolved_path"] == resolved_path:
+    for rec in _parse_read_records(raw_state):
+        if rec["resolved_path"] in (path_key, legacy_path):
             if rec["mtime_ns"] == mtime_ns:
                 start_val = rec["start_line"]
                 end_val = rec["end_line"]
@@ -498,21 +648,10 @@ def _check_and_record_read(
         else:
             others.append(rec)
 
-    if matching:
-        merged = _merge_read_intervals(matching)
-        covered = _intervals_cover(merged, req_start, req_end)
-        if not covered and req_end is None:
-            if line_count is None:
-                line_count = _count_text_lines(resolved)
-            if line_count is not None:
-                covered = _intervals_cover(merged, req_start, max(req_start, line_count))
-        if covered:
-            return _duplicate_read_reason(raw_path, req_start, req_end, is_full_file)
-
     new_intervals = _merge_read_intervals([*matching, (req_start, req_end)])
     updated_for_file: list[dict[str, object]] = [
         {
-            "resolved_path": resolved_path,
+            "resolved_path": path_key,
             "start_line": iv_start,
             "end_line": iv_end,
             "mtime_ns": mtime_ns,
@@ -523,15 +662,33 @@ def _check_and_record_read(
     updated_records = updated_records[-_MAX_READ_RECORDS:] if _MAX_READ_RECORDS > 0 else []
     new_state: dict[str, object] = {"records": updated_records}
     if tool_call_id:
-        seen_call_ids = [*seen_call_ids, tool_call_id][-_MAX_SEEN_CALL_IDS:]
+        seen_call_ids = [*seen_call_ids, tool_call_id][-_MAX_SEEN_CALL_IDS:] if _MAX_SEEN_CALL_IDS > 0 else []
     if seen_call_ids:
         new_state["seen_call_ids"] = seen_call_ids
     _save_guard_state(agency, state_file, new_state)
-    return None
+
+
+def _posttool_has_error(data: dict[str, object]) -> bool:
+    """Return True if a PostToolUse payload indicates the tool call failed."""
+    containers: list[dict[str, object]] = [data]
+    for key in ("toolResult", "toolOutput", "tool_result", "tool_output"):
+        nested = data.get(key)
+        if isinstance(nested, dict):
+            containers.append(nested)
+    for obj in containers:
+        if obj.get("isError") is True or obj.get("is_error") is True:
+            return True
+        err = obj.get("error")
+        if isinstance(err, str):
+            if err.strip():
+                return True
+        elif err:
+            return True
+    return False
 
 
 def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
-    """Handle Antigravity PreToolUse on ``read_file``."""
+    """Handle Antigravity PreToolUse on ``read_file`` (strictly read-only)."""
     _name, args = _extract_tool_call(data)
     raw_path = _extract_path(args)
     if not raw_path:
@@ -561,18 +718,6 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
     raw_end = _extract_line_bound(args, ("EndLine", "endLine", "end_line"))
     is_full_file = raw_start is None and raw_end is None
 
-    line_count: int | None = None
-    if is_full_file:
-        line_count = _count_text_lines(resolved)
-        if line_count is not None and line_count > READ_LINE_LIMIT:
-            outline = _format_outline(resolved)
-            reason = (
-                f"groundhog-agency: {raw_path} is {line_count} lines (>{READ_LINE_LIMIT}). "
-                f"Re-call read_file with StartLine and EndLine.\n"
-                f"repomap.py outline {raw_path}:\n{outline}"
-            )
-            return {"decision": "deny", "reason": reason}
-
     req_start = 1 if raw_start is None else _parse_positive_int(raw_start)
     if req_start is None:
         return {"decision": "allow"}
@@ -580,7 +725,28 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
     if raw_end is not None and (req_end is None or req_end < req_start):
         return {"decision": "allow"}
 
-    deny_reason = _check_and_record_read(
+    line_count: int | None = None
+    if req_end is None or (req_end - req_start + 1) > READ_LINE_LIMIT:
+        line_count = _count_text_lines(resolved)
+        if line_count is not None and line_count > READ_LINE_LIMIT:
+            span = (line_count - req_start + 1) if req_end is None else (req_end - req_start + 1)
+            if span > READ_LINE_LIMIT:
+                outline = _format_outline(resolved)
+                reason = (
+                    f"groundhog-agency: {raw_path} is {line_count} lines (>{READ_LINE_LIMIT}). "
+                    f"Re-call read_file with StartLine and EndLine.\n"
+                    f"repomap.py outline {raw_path}:\n{outline}"
+                )
+                gtq.append_event(
+                    project,
+                    "read_limit_block",
+                    path=_read_path_key(project, resolved),
+                    lines=line_count,
+                    span=span,
+                )
+                return {"decision": "deny", "reason": reason}
+
+    deny_reason = _check_duplicate_read(
         data,
         project,
         raw_path=raw_path,
@@ -592,8 +758,108 @@ def handle_pretool_read(data: dict[str, object]) -> dict[str, object]:
         line_count=line_count,
     )
     if deny_reason is not None:
+        gtq.append_event(
+            project,
+            "read_dedup_block",
+            path=_read_path_key(project, resolved),
+            start_line=req_start,
+            end_line=req_end,
+        )
         return {"decision": "deny", "reason": deny_reason}
     return {"decision": "allow"}
+
+
+def handle_posttool_read(data: dict[str, object]) -> dict[str, object]:
+    """Handle Antigravity PostToolUse on ``read_file`` by recording dedup state."""
+    if _posttool_has_error(data):
+        return {}
+
+    _name, args = _extract_tool_call(data)
+    raw_path = _extract_path(args)
+    if not raw_path:
+        return {}
+
+    project = _resolve_project(data)
+    if _is_duplicate_workspace_hook(data, project):
+        return {}
+
+    target = _resolve_target_path(raw_path, project)
+    try:
+        st = target.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return {}
+        resolved = target.resolve()
+    except OSError:
+        return {}
+
+    raw_start = _extract_line_bound(args, ("StartLine", "startLine", "start_line"))
+    raw_end = _extract_line_bound(args, ("EndLine", "endLine", "end_line"))
+    req_start = 1 if raw_start is None else _parse_positive_int(raw_start)
+    if req_start is None:
+        return {}
+    req_end = None if raw_end is None else _parse_positive_int(raw_end)
+    if raw_end is not None and (req_end is None or req_end < req_start):
+        return {}
+
+    _record_read(
+        data,
+        project,
+        resolved=resolved,
+        mtime_ns=st.st_mtime_ns,
+        req_start=req_start,
+        req_end=req_end,
+    )
+    return {}
+
+
+_WORKTREE_REL_PREFIX_RE = re.compile(r"^(?:\.worktrees|\.claude/worktrees)/[^/]+/(.+)$")
+
+
+def _project_roots(project: Path) -> tuple[Path, ...]:
+    roots: list[Path] = [Path(os.path.normpath(str(project)))]
+    with suppress(OSError, ValueError):
+        real = Path(os.path.realpath(project))
+        if real not in roots:
+            roots.append(real)
+    return tuple(roots)
+
+
+def _is_protected_write_path(cand: str, project_roots: tuple[Path, ...]) -> bool:
+    """Return True if ``cand`` targets a protected path, anchored to ``project_roots``.
+
+    Paths inside the project (including nested ``.worktrees/<name>/`` or
+    ``.claude/worktrees/<name>/`` worktrees) are matched repo-relatively against
+    ``gtq.DIFF_PROTECTED_PATH`` so template files like ``harness/.claude/hooks/*.py``
+    remain editable while root harness/CI/git/instruction paths stay protected.
+    Paths outside the project fall back to ``gtq.PROTECTED_PATH``.
+    """
+    p = Path(cand)
+    if not p.is_absolute():
+        rel_posix = cand.replace("\\", "/")
+        while rel_posix.startswith("./"):
+            rel_posix = rel_posix[2:]
+        if rel_posix and rel_posix != "." and not rel_posix.startswith(".."):
+            if gtq.DIFF_PROTECTED_PATH.search(rel_posix):
+                return True
+            wt = _WORKTREE_REL_PREFIX_RE.match(rel_posix)
+            return bool(wt and gtq.DIFF_PROTECTED_PATH.search(wt.group(1)))
+        return bool(gtq.PROTECTED_PATH.search(cand))
+
+    for root in project_roots:
+        try:
+            rel_posix = p.relative_to(root).as_posix()
+        except ValueError:
+            continue
+        if rel_posix == ".":
+            continue
+        if gtq.DIFF_PROTECTED_PATH.search(rel_posix):
+            return True
+        wt = _WORKTREE_REL_PREFIX_RE.match(rel_posix)
+        if wt and gtq.DIFF_PROTECTED_PATH.search(wt.group(1)):
+            return True
+        return False
+
+    return bool(gtq.PROTECTED_PATH.search(cand))
 
 
 def handle_pretool_write(data: dict[str, object]) -> dict[str, object]:
@@ -616,8 +882,9 @@ def handle_pretool_write(data: dict[str, object]) -> dict[str, object]:
             }
 
     if is_agy_subagent(data):
+        project_roots = _project_roots(project)
         for cand in candidates:
-            if gtq.PROTECTED_PATH.search(cand):
+            if _is_protected_write_path(cand, project_roots):
                 return {
                     "decision": "deny",
                     "reason": (
@@ -1052,16 +1319,18 @@ def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[
     state_file = f"agy-guards-{_conversation_key(data)}.json"
     state = _load_guard_state(agency / state_file) if agency is not None else {}
     step_key = _step_marker_key(latest)
+    subagent = is_agy_subagent(data)
 
-    if tokens >= ctx_halt:
+    if not subagent and tokens >= ctx_halt:
         return _handle_ctx_halt(tokens, ctx_halt, agency, state_file, state)
 
     warnings: list[str] = []
-    cold_halt, cold_warn = _check_cold_resume(latest, tokens, step_key, agency, state_file, state)
-    if cold_halt is not None:
-        return cold_halt
-    if cold_warn:
-        warnings.append(cold_warn)
+    if not subagent:
+        cold_halt, cold_warn = _check_cold_resume(latest, tokens, step_key, agency, state_file, state)
+        if cold_halt is not None:
+            return cold_halt
+        if cold_warn:
+            warnings.append(cold_warn)
 
     switch_halt, switch_warn = _check_model_switch(data, latest, tokens, step_key, agency, state_file, state)
     if switch_halt is not None:
@@ -1069,7 +1338,7 @@ def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[
     if switch_warn:
         warnings.append(switch_warn)
 
-    if tokens >= ctx_warn and not bool(state.get("ctx_warned")):
+    if not subagent and tokens >= ctx_warn and not bool(state.get("ctx_warned")):
         state["ctx_warned"] = True
         if agency is None or _save_guard_state(agency, state_file, state):
             warnings.append(
@@ -1179,6 +1448,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("pretool-read", help="PreToolUse handler for read_file")
     sub.add_parser("pretool-write", help="PreToolUse handler for edit_file|write_file")
     sub.add_parser("posttool", help="PostToolUse handler for edit_file|write_file")
+    sub.add_parser("posttool-read", help="PostToolUse handler for read_file")
     sub.add_parser("preinvocation", help="PreInvocation per-ticket turn circuit breaker")
     return p
 
@@ -1189,6 +1459,7 @@ _HANDLERS = {
     "pretool-read": handle_pretool_read,
     "pretool-write": handle_pretool_write,
     "posttool": handle_posttool,
+    "posttool-read": handle_posttool_read,
     "preinvocation": handle_preinvocation,
 }
 
