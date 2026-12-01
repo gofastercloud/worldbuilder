@@ -6,6 +6,11 @@ argument-hint: "<research question or comparison>"
 
 Research `$ARGUMENTS` rigorously using parallel read-only subagents (or direct tool calls if subagents are unavailable) and synthesise a grounded, cited brief.
 
+## Routing by runtime
+
+- **Antigravity (`run_workflow`):** for broad multi-track questions (2–4 tracks), orient first (at most 1 quick lookup), then execute `.agents/workflows/research_batch.py` via `run_workflow` passing `Args` (`question`, `tracks`, `max_steps` default `10` [8–12], `project`). It fans out `await parallel(...)` over read-only `researcher`/`scout` track agents with strict JSON schema (`track`, `findings`, `citations`, `gaps`) and prints `RESEARCH_SUMMARY`. Synthesise the grounded brief below from `RESEARCH_SUMMARY`. (For narrow single-fact lookups, answer directly in 1–2 calls without `run_workflow`.)
+- **Claude Code / Codex:** run the parallel read-only subagent workflow below (`researcher` for web and docs tracks, `scout` for codebase tracks on Claude Code; read-only subagent equivalents on Codex) with the same **8–12 lookups/track** budget, primary-source verification, straggler cancellation, and grounded brief output.
+
 ## 1. Orient First
 - If the question is narrow or single-fact, answer directly (at most 1–2 lookups) — do not spin up a research swarm for trivial lookups.
 - For broad comparisons, library evaluations, or architecture decisions, run one quick search to map the landscape, then decompose into **2–4 non-overlapping tracks** (cap at 2–3 on slower reasoning models).

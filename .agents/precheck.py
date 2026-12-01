@@ -201,6 +201,20 @@ def fetch_ticket_body(ticket_id: str, project: Path) -> tuple[str | None, str | 
     return None, "neither agent-gh nor gh found on PATH"
 
 
+_TEST_DIR_NAMES = frozenset({"tests", "test", "__tests__", "spec", "specs"})
+
+
+def _is_test_path(path: str) -> bool:
+    """Return True for conventional test file paths allowed during TDD."""
+    parts = Path(path.removeprefix("./")).parts
+    if not parts:
+        return False
+    if any(part.lower() in _TEST_DIR_NAMES for part in parts[:-1]):
+        return True
+    stem = Path(parts[-1].lower()).stem
+    return stem.startswith("test_") or stem.endswith(("_test", ".test", ".spec", "_spec"))
+
+
 def _matches_expected(path: str, expected: Sequence[str]) -> bool:
     norm_path = path.removeprefix("./")
     for raw in expected:
@@ -482,7 +496,10 @@ def run_precheck(
             if resolved_expected:
                 for path in changed:
                     if not _matches_expected(path, resolved_expected):
-                        blockers.append(f"outside expected files: {path}")
+                        if _is_test_path(path):
+                            notes.append(f"test file outside expected files (allowed for TDD): {path}")
+                        else:
+                            blockers.append(f"outside expected files: {path}")
             blockers.extend(_find_test_regressions(project_root, base_ref, branch_ref, changed))
             diff_stat = _git(project_root, "diff", "--stat", f"{base_ref}...{branch_ref}").stdout.strip()
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
