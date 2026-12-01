@@ -44,6 +44,25 @@ def _load_gtq() -> ModuleType:
 
 
 gtq = _load_gtq()
+_workspace_mod: ModuleType | None = None
+
+
+def _load_workspace() -> ModuleType:
+    global _workspace_mod
+    if _workspace_mod is None:
+        name = "workspace_for_precheck"
+        existing = sys.modules.get(name)
+        if existing is not None:
+            _workspace_mod = existing
+        else:
+            spec = importlib.util.spec_from_file_location(name, HERE / "workspace.py")
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            _workspace_mod = mod
+    return _workspace_mod
+
 
 TICKET_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
 SHELL_META_RE = re.compile(r"[;&|><`$()\n]")
@@ -102,6 +121,24 @@ _AGENT_BOX_INFRA_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(r"Unable to find image|groundhog-agent-box|OCI runtime|container runtime", re.IGNORECASE),
         "container image or runtime unavailable",
+    ),
+    (
+        re.compile(
+            r"Network connectivity is disabled"
+            r"|not found in the cache|wasn't found in the cache"
+            r"|because you are offline|in offline mode",
+            re.IGNORECASE,
+        ),
+        "offline package cache miss",
+    ),
+    (
+        re.compile(
+            r"(?:^|\b(?:sh|bash|zsh|make):\s*(?:\d+:\s*)?)\S+:\s*command not found\b"
+            r"|^/bin/(?:sh|bash|dash):\s*\d+:\s*\S+:\s*not found\s*$"
+            r"|^make:\s*\S+:\s*No such file or directory\s*$",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+        "toolchain unavailable in container",
     ),
     (re.compile(r"^agent-box:", re.MULTILINE), "agent-box launcher error"),
 )
@@ -294,6 +331,35 @@ def _fallback_diff_test_scan(diff_text: str, path: str) -> list[str]:
     return problems
 
 
+def _compare_py_test_stats(
+    per_file: Sequence[tuple[str, Counter[str], Counter[str], Counter[str], Counter[str]]],
+    added_globally: Counter[str],
+) -> list[str]:
+    problems: list[str] = []
+    for path, before_tests, after_tests, before_skips, after_skips in per_file:
+        for marker, after_count in after_skips.items():
+            if after_count > before_skips[marker]:
+                problems.append(f"introduced skipped/weakened test ({marker}) in {path}")
+        for name, before_count in before_tests.items():
+            removed = before_count - after_tests[name]
+            if removed > 0:
+                # Allow moving a test across changed files in the same branch/workspace.
+                moved = min(removed, added_globally[name])
+                added_globally[name] -= moved
+                if removed - moved > 0:
+                    problems.append(f"deleted test function {name} in {path}")
+    return problems
+
+
+def _extract_file_diff(unified_diff: str, path: str) -> str:
+    marker = f"diff --git a/{path} b/{path}\n"
+    start = unified_diff.find(marker)
+    if start == -1:
+        return ""
+    next_chunk = unified_diff.find("\ndiff --git ", start + len(marker))
+    return unified_diff[start:] if next_chunk == -1 else unified_diff[start : next_chunk + 1]
+
+
 def _find_test_regressions(project: Path, base_ref: str, branch: str, changed: Sequence[str]) -> list[str]:
     py_files = [p for p in changed if p.endswith(".py")]
     if not py_files:
@@ -327,20 +393,96 @@ def _find_test_regressions(project: Path, base_ref: str, branch: str, changed: S
                 added_globally[name] += delta
         per_file.append((path, before_tests, after_tests, before_skips, after_skips))
 
-    for path, before_tests, after_tests, before_skips, after_skips in per_file:
-        for marker, after_count in after_skips.items():
-            if after_count > before_skips[marker]:
-                problems.append(f"introduced skipped/weakened test ({marker}) in {path}")
-        for name, before_count in before_tests.items():
-            removed = before_count - after_tests[name]
-            if removed > 0:
-                # Allow moving a test across changed files in the same branch.
-                moved = min(removed, added_globally[name])
-                added_globally[name] -= moved
-                if removed - moved > 0:
-                    problems.append(f"deleted test function {name} in {path}")
-
+    problems.extend(_compare_py_test_stats(per_file, added_globally))
     return problems
+
+
+def _find_test_regressions_ws(
+    project: Path,
+    base_commit: str,
+    ws_dir: Path,
+    changed: Sequence[str],
+    unified_diff: str,
+) -> list[str]:
+    py_files = [p for p in changed if p.endswith(".py")]
+    if not py_files:
+        return []
+
+    per_file: list[tuple[str, Counter[str], Counter[str], Counter[str], Counter[str]]] = []
+    added_globally: Counter[str] = Counter()
+    problems: list[str] = []
+
+    for path in py_files:
+        before_src = _git_show(project, base_commit, path)
+        after_file = ws_dir / path
+        after_src = (
+            after_file.read_text(encoding="utf-8", errors="replace")
+            if after_file.is_file() and not after_file.is_symlink()
+            else ""
+        )
+        try:
+            before_tests, before_skips = (
+                _collect_py_stats(before_src) if before_src else (Counter(), Counter())
+            )
+            after_tests, after_skips = _collect_py_stats(after_src) if after_src else (Counter(), Counter())
+        except SyntaxError:
+            problems.extend(_fallback_diff_test_scan(_extract_file_diff(unified_diff, path), path))
+            continue
+
+        for name, count in after_tests.items():
+            delta = count - before_tests[name]
+            if delta > 0:
+                added_globally[name] += delta
+        per_file.append((path, before_tests, after_tests, before_skips, after_skips))
+
+    problems.extend(_compare_py_test_stats(per_file, added_globally))
+    return problems
+
+
+def _workspace_diff_problems(ws_diff: dict[str, object]) -> list[str]:
+    problems: list[str] = []
+    changed_files = ws_diff.get("changed_files")
+    if isinstance(changed_files, list):
+        for path in changed_files:
+            if isinstance(path, str) and gtq.DIFF_PROTECTED_PATH.search(path):
+                problems.append(f"protected path {path}")
+    symlinks = ws_diff.get("symlinks")
+    if isinstance(symlinks, list):
+        for path in symlinks:
+            if isinstance(path, str):
+                problems.append(f"symlink, submodule or mode change: mode 120000 {path}")
+    mode_changes = ws_diff.get("mode_changes")
+    if isinstance(mode_changes, list):
+        for item in mode_changes:
+            if isinstance(item, dict):
+                old_m = item.get("old_mode", "")
+                new_m = item.get("new_mode", "")
+                path = item.get("path", "")
+                problems.append(f"symlink, submodule or mode change: mode change {old_m} => {new_m} {path}")
+    return problems
+
+
+def _format_ws_diff_stat(ws_diff: dict[str, object]) -> str:
+    additions = set(ws_diff.get("additions") or []) if isinstance(ws_diff.get("additions"), list) else set()
+    deletions = set(ws_diff.get("deletions") or []) if isinstance(ws_diff.get("deletions"), list) else set()
+    changed = ws_diff.get("changed_files")
+    if not isinstance(changed, list) or not changed:
+        return ""
+    lines: list[str] = []
+    for path in changed:
+        if not isinstance(path, str):
+            continue
+        if path in additions:
+            kind = "added"
+        elif path in deletions:
+            kind = "deleted"
+        else:
+            kind = "modified"
+        lines.append(f" {path} | {kind}")
+    count = len(lines)
+    noun = "file" if count == 1 else "files"
+    lines.append(f" {count} {noun} changed")
+    return "\n".join(lines)
 
 
 def _is_agent_box_infra_failure(returncode: int, output: str) -> str | None:
@@ -431,10 +573,100 @@ def _trim_diff(raw_diff: str, max_chars: int) -> str:
     return raw_diff[:max_chars] + f"\n... [truncated {omitted} chars]"
 
 
+def _check_expected_files(
+    changed: Sequence[str],
+    resolved_expected: Sequence[str],
+    blockers: list[str],
+    notes: list[str],
+) -> None:
+    if not resolved_expected:
+        return
+    for path in changed:
+        if not _matches_expected(path, resolved_expected):
+            if _is_test_path(path):
+                notes.append(f"test file outside expected files (allowed for TDD): {path}")
+            else:
+                blockers.append(f"outside expected files: {path}")
+
+
+def _run_precheck_ws(
+    ticket_id: str,
+    ws: Path | str,
+    project_root: Path,
+    *,
+    verify: str,
+    resolved_expected: Sequence[str],
+    notes: list[str],
+    max_diff_chars: int,
+    verify_timeout: int,
+) -> dict[str, object]:
+    ws_mod = _load_workspace()
+    blockers: list[str] = []
+    verify_ok = False
+    verify_runner = "none"
+    diff_stat = ""
+    diff_payload = ""
+    base_ref = ""
+    ws_path_str = str(ws)
+    ws_path: Path | None = None
+    ws_diff: dict[str, object] | None = None
+
+    try:
+        ws_path = ws_mod.validate_ws_path(project_root, Path(ws))
+        ws_path_str = str(ws_path)
+        ws_diff = ws_mod.diff_workspace(project_root, ws_path)
+    except (ValueError, RuntimeError, OSError) as exc:
+        blockers.append(f"workspace error: {exc}")
+
+    if ws_diff is not None and ws_path is not None:
+        base_ref = str(ws_diff.get("base_commit") or "")
+        changed_raw = ws_diff.get("changed_files")
+        changed = [p for p in changed_raw if isinstance(p, str)] if isinstance(changed_raw, list) else []
+        unified_diff = str(ws_diff.get("unified_diff") or "")
+
+        blockers.extend(_workspace_diff_problems(ws_diff))
+        _check_expected_files(changed, resolved_expected, blockers, notes)
+        blockers.extend(_find_test_regressions_ws(project_root, base_ref, ws_path, changed, unified_diff))
+        diff_stat = _format_ws_diff_stat(ws_diff)
+
+        try:
+            verify_ok, verify_runner, verify_tail, verify_notes = _run_verify(
+                ws_path, verify, timeout=verify_timeout
+            )
+            notes.extend(verify_notes)
+            if not verify_ok:
+                detail = f": {verify_tail}" if verify_tail else ""
+                blockers.append(f"verify failed ({verify_runner}){detail}")
+        except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
+            verify_ok = False
+            blockers.append(f"verify error: {exc}")
+
+        passed = verify_ok and not blockers
+        if passed:
+            diff_payload = _trim_diff(unified_diff, max_diff_chars)
+    else:
+        passed = False
+
+    return {
+        "ticket": ticket_id,
+        "branch": "",
+        "ws": ws_path_str,
+        "base": base_ref,
+        "passed": passed,
+        "verify_ok": verify_ok,
+        "verify_runner": verify_runner,
+        "blockers": blockers,
+        "notes": notes,
+        "diff_stat": diff_stat,
+        "diff": diff_payload,
+    }
+
+
 def run_precheck(
     ticket: int | str,
-    branch: str,
+    branch: str | None = None,
     *,
+    ws: Path | str | None = None,
     project: Path | str = ".",
     verify: str = "make verify",
     base: str | None = None,
@@ -443,13 +675,40 @@ def run_precheck(
     max_diff_chars: int = 12_000,
     verify_timeout: int = 300,
 ) -> dict[str, object]:
-    """Run deterministic pre-review checks for ``branch`` against ``base``."""
+    """Run deterministic pre-review checks for ``branch`` or CoW workspace ``ws``."""
+    if (branch is None) == (ws is None):
+        raise ValueError("specify exactly one of branch or ws")
+
     ticket_id = _normalise_ticket(ticket)
-    branch_ref = _validate_ref(branch, "branch")
     project_root = Path(project).resolve()
 
-    blockers: list[str] = []
     notes: list[str] = []
+    resolved_expected: list[str]
+    if expected_files is not None:
+        resolved_expected = [e.strip().removeprefix("./") for e in expected_files if e.strip()]
+    else:
+        body = ticket_body
+        if body is None:
+            body, fetch_note = fetch_ticket_body(ticket_id, project_root)
+            if fetch_note:
+                notes.append(f"expected files skipped ({fetch_note})")
+        resolved_expected = parse_expected_files(body or "")
+
+    if ws is not None:
+        return _run_precheck_ws(
+            ticket_id,
+            ws,
+            project_root,
+            verify=verify,
+            resolved_expected=resolved_expected,
+            notes=notes,
+            max_diff_chars=max_diff_chars,
+            verify_timeout=verify_timeout,
+        )
+
+    assert branch is not None
+    branch_ref = _validate_ref(branch, "branch")
+    blockers: list[str] = []
     verify_ok = False
     verify_runner = "none"
     diff_stat = ""
@@ -472,17 +731,6 @@ def run_precheck(
     ):
         blockers.append(f"base ref not found: {base_ref}")
 
-    resolved_expected: list[str]
-    if expected_files is not None:
-        resolved_expected = [e.strip().removeprefix("./") for e in expected_files if e.strip()]
-    else:
-        body = ticket_body
-        if body is None:
-            body, fetch_note = fetch_ticket_body(ticket_id, project_root)
-            if fetch_note:
-                notes.append(f"expected files skipped ({fetch_note})")
-        resolved_expected = parse_expected_files(body or "")
-
     if not blockers:
         try:
             blockers.extend(gtq.diff_problems(project_root, base_ref, branch_ref))
@@ -493,13 +741,7 @@ def run_precheck(
                 ).stdout.splitlines()
                 if line.strip()
             ]
-            if resolved_expected:
-                for path in changed:
-                    if not _matches_expected(path, resolved_expected):
-                        if _is_test_path(path):
-                            notes.append(f"test file outside expected files (allowed for TDD): {path}")
-                        else:
-                            blockers.append(f"outside expected files: {path}")
+            _check_expected_files(changed, resolved_expected, blockers, notes)
             blockers.extend(_find_test_regressions(project_root, base_ref, branch_ref, changed))
             diff_stat = _git(project_root, "diff", "--stat", f"{base_ref}...{branch_ref}").stdout.strip()
         except (RuntimeError, OSError, subprocess.TimeoutExpired) as exc:
@@ -566,9 +808,11 @@ def run_precheck(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Deterministic pre-review gate for ticket branches.")
+    p = argparse.ArgumentParser(description="Deterministic pre-review gate for ticket branches/workspaces.")
     p.add_argument("--ticket", required=True, help="Ticket number (e.g. 33 or #33)")
-    p.add_argument("--branch", required=True, help="Branch name to validate")
+    target = p.add_mutually_exclusive_group(required=True)
+    target.add_argument("--branch", default=None, help="Branch name to validate")
+    target.add_argument("--ws", default=None, help="CoW workspace path under <project>/.ws/ to validate")
     p.add_argument("--verify", default="make verify", help="Verification command (default: 'make verify')")
     p.add_argument("--project", default=".", help="Repository root (default: '.')")
     p.add_argument("--base", default=None, help="Base ref (default: origin/<default-branch>)")
@@ -592,6 +836,7 @@ def main(argv: list[str] | None = None, *, ticket_body: str | None = None) -> in
     result = run_precheck(
         args.ticket,
         args.branch,
+        ws=args.ws,
         project=args.project,
         verify=args.verify,
         base=args.base,

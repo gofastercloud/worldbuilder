@@ -9,6 +9,8 @@ Replaces repetitive orchestrator tool turns with single-shot subcommands:
   watch  Check open agent-authored or specific PRs without `git pull` and label failed tickets
   digest Combine `gtq.py` verdict metrics with open issue counts and open agent-authored PR summary
   handoff Spawn a fresh Antigravity continuation session after updating `STATUS.md`
+  ws     Create, diff, inspect, and safely clean CoW per-ticket workspaces under `.ws/t-<N>`
+  board  Render local multi-project Kanban board via CLI (`--cli`) or loopback web UI (`--serve`)
 
 Stdlib only (Python 3.9+). Outputs compact JSON on stdout.
 """
@@ -16,6 +18,7 @@ Stdlib only (Python 3.9+). Outputs compact JSON on stdout.
 from __future__ import annotations
 
 import argparse
+import base64
 import fnmatch
 import importlib.util
 import json
@@ -66,6 +69,12 @@ _GITHUB_REMOTE_PATTERNS = (
     re.compile(r"^ssh://git@github\.com/([^/]+/[^/]+?)(?:\.git)?/?$"),
 )
 
+GRAPHQL_MAX_FILES = 50
+GRAPHQL_MAX_PAYLOAD_BYTES = 25 * 1024 * 1024
+_CREATE_COMMIT_MUTATION = (
+    "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { oid } } }"
+)
+
 
 def _load_gtq() -> ModuleType:
     name = "gtq_for_ops"
@@ -78,6 +87,74 @@ def _load_gtq() -> ModuleType:
 
 
 gtq = _load_gtq()
+_workspace_mod: ModuleType | None = None
+_board_mod: ModuleType | None = None
+_board_ui_mod: ModuleType | None = None
+
+
+def _load_workspace() -> ModuleType:
+    global _workspace_mod
+    if _workspace_mod is None:
+        name = "workspace_for_ops"
+        spec = importlib.util.spec_from_file_location(name, HERE / "workspace.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        _workspace_mod = mod
+    return _workspace_mod
+
+
+def _load_board() -> ModuleType | None:
+    global _board_mod
+    if _board_mod is not None:
+        return _board_mod
+    board_path = HERE / "board.py"
+    if not board_path.is_file():
+        return None
+    try:
+        name = "board_for_ops"
+        spec = importlib.util.spec_from_file_location(name, board_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        _board_mod = mod
+    except Exception:
+        return None
+    return _board_mod
+
+
+def _load_board_ui() -> ModuleType:
+    global _board_ui_mod
+    if _board_ui_mod is None:
+        name = "board_ui_for_ops"
+        spec = importlib.util.spec_from_file_location(name, HERE / "board_ui.py")
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        spec.loader.exec_module(mod)
+        _board_ui_mod = mod
+    return _board_ui_mod
+
+
+def _emit_board_event(project: Path, *, repo_slug: str | None = None, **kwargs: Any) -> None:
+    board = _load_board()
+    if board is None:
+        return
+    with suppress(Exception):
+        slug = (repo_slug or "").strip() or board.detect_repo_slug(project)
+        board.record_event(repo_slug=slug, **kwargs)
+
+
+def _mark_board_synced(project: Path, *, repo_slug: str | None = None) -> None:
+    board = _load_board()
+    if board is None:
+        return
+    with suppress(Exception):
+        slug = (repo_slug or "").strip() or board.detect_repo_slug(project)
+        board.mark_repo_synced(slug, project)
 
 
 @dataclass(frozen=True)
@@ -102,15 +179,23 @@ def _resolve_bin(primary: str, fallback: str) -> str:
     return found
 
 
-def _run(cmd: Sequence[str], cwd: Path, *, timeout: int = 60) -> str:
-    proc = subprocess.run(
-        list(cmd),
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-        check=False,
-    )
+def _run(
+    cmd: Sequence[str],
+    cwd: Path,
+    *,
+    timeout: int = 60,
+    input_text: str | None = None,
+) -> str:
+    kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "capture_output": True,
+        "text": True,
+        "timeout": timeout,
+        "check": False,
+    }
+    if input_text is not None:
+        kwargs["input"] = input_text
+    proc = subprocess.run(list(cmd), **kwargs)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "command failed").strip().splitlines()
         msg = detail[-1] if detail else "command failed"
@@ -409,8 +494,7 @@ def _extract_ticket_from_pr(pr: dict[str, Any]) -> int | None:
     return None
 
 
-def cmd_sync(args: argparse.Namespace) -> int:
-    project = Path(args.project).resolve()
+def _sync_one(project: Path, *, repo_slug: str | None = None) -> dict[str, Any]:
     git_bin = _resolve_bin("agent-git", "git")
     gh_bin = _resolve_bin("agent-gh", "gh")
 
@@ -438,19 +522,37 @@ def cmd_sync(args: argparse.Namespace) -> int:
     flagged_tickets: set[int] = set()
     if isinstance(open_prs, list):
         for pr in open_prs:
-            if not isinstance(pr, dict) or not _pr_has_failed_checks(pr):
+            if not isinstance(pr, dict):
                 continue
             ticket = _extract_ticket_from_pr(pr)
-            if ticket is not None and ticket not in flagged_tickets:
-                flagged_tickets.add(ticket)
-                _run([gh_bin, "issue", "edit", "--add-label", "needs-human", str(ticket)], cwd=project)
-            failed_prs.append(
-                {
-                    "pr": pr.get("number"),
-                    "ticket": ticket,
-                    "title": pr.get("title", ""),
-                }
-            )
+            if _pr_has_failed_checks(pr):
+                if ticket is not None and ticket not in flagged_tickets:
+                    flagged_tickets.add(ticket)
+                    _run([gh_bin, "issue", "edit", "--add-label", "needs-human", str(ticket)], cwd=project)
+                    _emit_board_event(
+                        project,
+                        repo_slug=repo_slug,
+                        ticket=ticket,
+                        event="needs_human",
+                        title=str(pr.get("title") or ""),
+                        pr_url=str(pr.get("url") or ""),
+                    )
+                failed_prs.append(
+                    {
+                        "pr": pr.get("number"),
+                        "ticket": ticket,
+                        "title": pr.get("title", ""),
+                    }
+                )
+            elif ticket is not None and ticket not in flagged_tickets:
+                _emit_board_event(
+                    project,
+                    repo_slug=repo_slug,
+                    ticket=ticket,
+                    event="shipped",
+                    title=str(pr.get("title") or ""),
+                    pr_url=str(pr.get("url") or ""),
+                )
 
     in_progress_raw = _run(
         [
@@ -469,18 +571,79 @@ def cmd_sync(args: argparse.Namespace) -> int:
         cwd=project,
     )
     in_progress = json.loads(in_progress_raw or "[]")
+    if isinstance(in_progress, list):
+        for issue in in_progress:
+            if not isinstance(issue, dict):
+                continue
+            raw_num = issue.get("number")
+            if isinstance(raw_num, int) and raw_num not in flagged_tickets:
+                _emit_board_event(
+                    project,
+                    repo_slug=repo_slug,
+                    ticket=raw_num,
+                    event="claimed",
+                    title=str(issue.get("title") or ""),
+                )
 
-    print(
-        _compact_json(
-            {
-                "pulled": True,
-                "default_branch": default,
-                "open_pr_count": len(open_prs) if isinstance(open_prs, list) else 0,
-                "failed_prs": failed_prs,
-                "in_progress": in_progress if isinstance(in_progress, list) else [],
-            }
-        )
-    )
+    _mark_board_synced(project, repo_slug=repo_slug)
+    return {
+        "pulled": True,
+        "default_branch": default,
+        "open_pr_count": len(open_prs) if isinstance(open_prs, list) else 0,
+        "failed_prs": failed_prs,
+        "in_progress": in_progress if isinstance(in_progress, list) else [],
+    }
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    if getattr(args, "all", False):
+        board = _load_board()
+        if board is None:
+            raise RuntimeError("board.py is unavailable; cannot read ~/.agency/repos.json")
+        registered = board.load_repos()
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        for entry in registered:
+            raw_path = str(entry.get("path") or "")
+            slug = str(entry.get("slug") or "")
+            repo_path = Path(raw_path)
+            if not raw_path or not repo_path.is_dir():
+                all_ok = False
+                results.append(
+                    {
+                        "slug": slug,
+                        "path": raw_path,
+                        "ok": False,
+                        "error": "repository path not found",
+                    }
+                )
+                continue
+            try:
+                summary = _sync_one(repo_path.resolve(), repo_slug=slug or None)
+            except (RuntimeError, ValueError, OSError) as exc:
+                all_ok = False
+                results.append(
+                    {
+                        "slug": slug or board.detect_repo_slug(repo_path),
+                        "path": str(repo_path.resolve()),
+                        "ok": False,
+                        "error": str(exc),
+                    }
+                )
+            else:
+                results.append(
+                    {
+                        "slug": slug or board.detect_repo_slug(repo_path),
+                        "path": str(repo_path.resolve()),
+                        "ok": True,
+                        **summary,
+                    }
+                )
+        print(_compact_json({"all": True, "repo_count": len(results), "repos": results}))
+        return 0 if all_ok else 1
+
+    project = Path(args.project).resolve()
+    print(_compact_json(_sync_one(project)))
     return 0
 
 
@@ -583,6 +746,7 @@ def cmd_claim(args: argparse.Namespace) -> int:
         ],
         cwd=project,
     )
+    _emit_board_event(project, ticket=ticket, event="claimed")
     print(
         _compact_json(
             {
@@ -691,30 +855,260 @@ def _extract_pr_ref(pr_output: str, fallback: str) -> str:
     return text or fallback
 
 
+def _slugify_branch(text: str, max_len: int = 40) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    if len(slug) > max_len:
+        slug = slug[:max_len].rstrip("-")
+    return slug or "change"
+
+
+def _workspace_diff_problems(ws_diff: dict[str, Any]) -> list[str]:
+    problems: list[str] = []
+    for path in ws_diff.get("changed_files") or []:
+        if gtq.DIFF_PROTECTED_PATH.search(path):
+            problems.append(f"protected path {path}")
+    for path in ws_diff.get("symlinks") or []:
+        problems.append(f"symlink, submodule or mode change: mode 120000 {path}")
+    for item in ws_diff.get("mode_changes") or []:
+        old_m = item.get("old_mode", "")
+        new_m = item.get("new_mode", "")
+        path = item.get("path", "")
+        problems.append(f"symlink, submodule or mode change: mode change {old_m} => {new_m} {path}")
+    return problems
+
+
+def _ws_payload_bytes(ws_dir: Path, ws_diff: dict[str, Any]) -> int:
+    total = 0
+    for rel in list(ws_diff.get("additions") or []) + list(ws_diff.get("modifications") or []):
+        total += (ws_dir / rel).stat().st_size
+    return total
+
+
+def _can_use_graphql_commit(
+    gh_bin: str,
+    slug: str | None,
+    ws_dir: Path,
+    ws_diff: dict[str, Any],
+) -> bool:
+    if Path(gh_bin).name != "agent-gh":
+        return False
+    if not slug:
+        return False
+    if ws_diff.get("binary_paths"):
+        return False
+    if len(ws_diff.get("changed_files") or []) > GRAPHQL_MAX_FILES:
+        return False
+    return _ws_payload_bytes(ws_dir, ws_diff) <= GRAPHQL_MAX_PAYLOAD_BYTES
+
+
+def _commit_ws_graphql(
+    gh_bin: str,
+    project: Path,
+    slug: str,
+    branch: str,
+    base_commit: str,
+    headline: str,
+    ws_dir: Path,
+    ws_diff: dict[str, Any],
+) -> str:
+    _run(
+        [
+            gh_bin,
+            "api",
+            "--method",
+            "POST",
+            f"repos/{slug}/git/refs",
+            "-f",
+            f"ref=refs/heads/{branch}",
+            "-f",
+            f"sha={base_commit}",
+        ],
+        cwd=project,
+    )
+
+    add_paths = sorted(set(ws_diff.get("additions") or []) | set(ws_diff.get("modifications") or []))
+    del_paths = sorted(set(ws_diff.get("deletions") or []))
+    file_changes: dict[str, Any] = {}
+    if add_paths:
+        file_changes["additions"] = [
+            {
+                "path": rel,
+                "contents": base64.b64encode((ws_dir / rel).read_bytes()).decode("ascii"),
+            }
+            for rel in add_paths
+        ]
+    if del_paths:
+        file_changes["deletions"] = [{"path": rel} for rel in del_paths]
+
+    payload = {
+        "query": _CREATE_COMMIT_MUTATION,
+        "variables": {
+            "input": {
+                "branch": {
+                    "repositoryNameWithOwner": slug,
+                    "branchName": branch,
+                },
+                "message": {"headline": headline},
+                "fileChanges": file_changes,
+                "expectedHeadOid": base_commit,
+            }
+        },
+    }
+    raw = _run(
+        [gh_bin, "api", "graphql", "--input", "-"],
+        cwd=project,
+        input_text=json.dumps(payload),
+    )
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"invalid GraphQL response: {exc}") from exc
+    if isinstance(data, dict) and data.get("errors"):
+        raise RuntimeError(f"GraphQL createCommitOnBranch error: {data['errors']}")
+    commit = ((data.get("data") or {}).get("createCommitOnBranch") or {}).get("commit") or {}
+    return str(commit.get("oid") or "")
+
+
+def _https_origin_url(project: Path, slug: str | None) -> str | None:
+    proc = subprocess.run(
+        ["git", "remote", "get-url", "origin"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    url = proc.stdout.strip()
+    if slug and url.startswith(("git@github.com:", "ssh://git@github.com/")):
+        return f"https://github.com/{slug}.git"
+    return url or None
+
+
+def _commit_ws_git_fallback(
+    git_bin: str,
+    project: Path,
+    slug: str | None,
+    branch: str,
+    base_commit: str,
+    headline: str,
+    ws_dir: Path,
+    ws_diff: dict[str, Any],
+) -> None:
+    with tempfile.TemporaryDirectory(prefix="agency-ops-ship-") as tmp_root:
+        tmp_repo = Path(tmp_root) / "repo"
+        _run(["git", "clone", "--shared", "--no-checkout", str(project), str(tmp_repo)], cwd=project)
+        origin_url = _https_origin_url(project, slug)
+        if origin_url:
+            _run(["git", "remote", "set-url", "origin", origin_url], cwd=tmp_repo)
+        _run(["git", "checkout", "-q", "-b", branch, base_commit], cwd=tmp_repo)
+
+        for rel in ws_diff.get("deletions") or []:
+            target = tmp_repo / rel
+            if target.exists() or target.is_symlink():
+                target.unlink()
+        for rel in list(ws_diff.get("additions") or []) + list(ws_diff.get("modifications") or []):
+            src = ws_dir / rel
+            dst = tmp_repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst, follow_symlinks=False)
+
+        _run(["git", "add", "-A"], cwd=tmp_repo)
+        _run(
+            [
+                "git",
+                "-c",
+                "user.name=groundhog-agent",
+                "-c",
+                "user.email=agent@groundhog.local",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                headline,
+            ],
+            cwd=tmp_repo,
+        )
+        problems = gtq.diff_problems(tmp_repo, base_commit, branch)
+        if problems:
+            raise RuntimeError("refusing to ship: " + "; ".join(problems))
+        _run([git_bin, "push", "-u", "origin", branch], cwd=tmp_repo)
+
+
 def cmd_ship(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     ticket = _parse_ticket_number(args.ticket)
-    branch = args.branch.strip()
     default = gtq.default_branch(project)
-    _validate_branch_name(branch, default)
-
-    diff_base = args.base or f"origin/{default}"
-    problems = gtq.diff_problems(project, diff_base, branch)
-    if problems:
-        print(
-            f"refusing to ship `{branch}`: " + "; ".join(problems),
-            file=sys.stderr,
-        )
-        return 1
-
-    git_bin = _resolve_bin("agent-git", "git")
-    gh_bin = _resolve_bin("agent-gh", "gh")
-    policy = args.policy or detect_repo_policy(project)
     base_branch = args.base.removeprefix("origin/") if args.base else default
 
-    _run([git_bin, "push", "-u", "origin", branch], cwd=project)
+    ws_arg = getattr(args, "ws", None)
+    ws_dir: Path | None = None
+    commit_method = "git-fallback"
 
-    title = args.title or _fetch_issue_title(gh_bin, project, ticket)
+    if ws_arg:
+        ws_mod = _load_workspace()
+        ws_dir = ws_mod.validate_ws_path(project, Path(ws_arg))
+        ws_diff = ws_mod.diff_workspace(project, ws_dir)
+        if not ws_diff.get("changed_files"):
+            print(f"refusing to ship `{ws_dir}`: workspace has no changes", file=sys.stderr)
+            return 1
+        problems = _workspace_diff_problems(ws_diff)
+        if problems:
+            print(f"refusing to ship `{ws_dir}`: " + "; ".join(problems), file=sys.stderr)
+            return 1
+
+        git_bin = _resolve_bin("agent-git", "git")
+        gh_bin = _resolve_bin("agent-gh", "gh")
+        policy = args.policy or detect_repo_policy(project)
+        title = args.title or _fetch_issue_title(gh_bin, project, ticket)
+        branch = (
+            args.branch.strip() if args.branch else f"agent/implementer/t-{ticket}-{_slugify_branch(title)}"
+        )
+        _validate_branch_name(branch, default)
+
+        base_commit = str(ws_diff["base_commit"])
+        slug = detect_github_slug(project)
+        headline = f"{title} (#{ticket})"
+
+        if _can_use_graphql_commit(gh_bin, slug, ws_dir, ws_diff):
+            assert slug is not None
+            try:
+                _commit_ws_graphql(gh_bin, project, slug, branch, base_commit, headline, ws_dir, ws_diff)
+                commit_method = "graphql"
+            except RuntimeError:
+                _commit_ws_git_fallback(
+                    git_bin, project, slug, branch, base_commit, headline, ws_dir, ws_diff
+                )
+                commit_method = "git-fallback"
+        else:
+            _commit_ws_git_fallback(git_bin, project, slug, branch, base_commit, headline, ws_dir, ws_diff)
+            commit_method = "git-fallback"
+    else:
+        if not args.branch:
+            raise ValueError("specify either a branch name or --ws <path>")
+        branch = args.branch.strip()
+        _validate_branch_name(branch, default)
+
+        diff_base = args.base or f"origin/{default}"
+        problems = gtq.diff_problems(project, diff_base, branch)
+        if problems:
+            print(
+                f"refusing to ship `{branch}`: " + "; ".join(problems),
+                file=sys.stderr,
+            )
+            return 1
+
+        git_bin = _resolve_bin("agent-git", "git")
+        gh_bin = _resolve_bin("agent-gh", "gh")
+        policy = args.policy or detect_repo_policy(project)
+
+        _run([git_bin, "push", "-u", "origin", branch], cwd=project)
+        title = args.title or _fetch_issue_title(gh_bin, project, ticket)
+
     body_text = _build_pr_body(ticket, args.verdict or "", args.reason or "")
 
     fd, tmp_name = tempfile.mkstemp(prefix=f"agency-ops-pr-{ticket}-", suffix=".md")
@@ -749,6 +1143,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
         _run([gh_bin, "pr", "merge", "--squash", "--auto", "--delete-branch", pr_ref], cwd=project)
         merged_queued = True
         _run([gh_bin, "issue", "edit", "--remove-label", "in-progress", str(ticket)], cwd=project)
+        _emit_board_event(project, ticket=ticket, event="shipped", title=title, pr_url=pr_url)
     else:
         _run(
             [
@@ -763,20 +1158,25 @@ def cmd_ship(args: argparse.Namespace) -> int:
             ],
             cwd=project,
         )
+        _emit_board_event(project, ticket=ticket, event="needs_human", title=title, pr_url=pr_url)
 
-    print(
-        _compact_json(
-            {
-                "ticket": ticket,
-                "branch": branch,
-                "policy": policy,
-                "pr_url": pr_url,
-                "pr_ref": pr_ref,
-                "draft": policy == "human-review",
-                "merged_queued": merged_queued,
-            }
-        )
-    )
+    ws_cleaned = False
+    if ws_dir is not None:
+        ws_cleaned = bool(_load_workspace().clean_workspace(project, ws_dir).get("cleaned"))
+
+    payload: dict[str, Any] = {
+        "ticket": ticket,
+        "branch": branch,
+        "policy": policy,
+        "pr_url": pr_url,
+        "pr_ref": pr_ref,
+        "draft": policy == "human-review",
+        "merged_queued": merged_queued,
+        "commit_method": commit_method,
+    }
+    if ws_dir is not None:
+        payload["ws_cleaned"] = ws_cleaned
+    print(_compact_json(payload))
     return 0
 
 
@@ -1334,6 +1734,65 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ws_create(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    ticket = _parse_ticket_number(args.ticket)
+    result = _load_workspace().create_workspace(project, ticket, base=args.base, force=bool(args.force))
+    print(_compact_json(result))
+    return 0
+
+
+def cmd_ws_diff(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    ws_mod = _load_workspace()
+    if args.ws_dir:
+        ws_dir = ws_mod.validate_ws_path(project, Path(args.ws_dir))
+    elif args.ticket:
+        ws_dir = ws_mod.workspace_path(project, _parse_ticket_number(args.ticket))
+    else:
+        raise ValueError("specify a ticket number or --ws-dir")
+    result = ws_mod.diff_workspace(project, ws_dir)
+    print(_compact_json(result))
+    return 0
+
+
+def cmd_ws_status(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    ticket = _parse_ticket_number(args.ticket) if args.ticket else None
+    result = _load_workspace().status_workspace(project, ticket)
+    print(_compact_json(result))
+    return 0
+
+
+def cmd_ws_clean(args: argparse.Namespace) -> int:
+    project = Path(args.project).resolve()
+    ws_mod = _load_workspace()
+    if args.path:
+        target: Path | int = Path(args.path)
+    elif args.ticket:
+        target = _parse_ticket_number(args.ticket)
+    else:
+        raise ValueError("specify a ticket number or --path to clean")
+    result = ws_mod.clean_workspace(project, target)
+    print(_compact_json(result))
+    return 0
+
+
+def cmd_board(args: argparse.Namespace) -> int:
+    if args.cli and args.serve:
+        raise ValueError("cannot combine --cli and --serve")
+    board_ui = _load_board_ui()
+    if args.serve:
+        return int(board_ui.serve_board(port=args.port, agency_dir=args.agency_dir))
+    state = board_ui.load_board_state(
+        agency_dir=args.agency_dir,
+        repo=args.repo,
+        harness=args.harness,
+    )
+    print(board_ui.format_cli_board(state))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     default_project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
     parser = argparse.ArgumentParser(
@@ -1344,6 +1803,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_sync = sub.add_parser("sync", help="Pull default branch and flag failed agent-authored PRs")
     p_sync.add_argument("--project", default=default_project, help="repository root")
+    p_sync.add_argument(
+        "--all",
+        action="store_true",
+        help="sync all repositories registered in ~/.agency/repos.json",
+    )
     p_sync.set_defaults(fn=cmd_sync)
 
     p_pick = sub.add_parser("pick", help="Select unblocked, prioritised, file-disjoint tickets")
@@ -1359,7 +1823,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ship = sub.add_parser("ship", help="Validate diff, push branch, open PR, and update labels")
     p_ship.add_argument("ticket", help="issue number (e.g. 32 or #32)")
-    p_ship.add_argument("branch", help="ticket branch name")
+    p_ship.add_argument(
+        "branch",
+        nargs="?",
+        default=None,
+        help="ticket branch name (optional when --ws is given)",
+    )
+    p_ship.add_argument("--ws", default=None, help="CoW workspace path under <project>/.ws/")
     p_ship.add_argument("--project", default=default_project, help="repository root")
     p_ship.add_argument("--title", default=None, help="override PR title")
     p_ship.add_argument("--verdict", default="", help="reviewer verdict (e.g. PASS)")
@@ -1408,6 +1878,60 @@ def build_parser() -> argparse.ArgumentParser:
         help="print CreateConversation request and payload without making an HTTP call",
     )
     p_handoff.set_defaults(fn=cmd_handoff)
+
+    p_ws = sub.add_parser("ws", help="Manage CoW per-ticket workspaces under .ws/t-<N>")
+    ws_sub = p_ws.add_subparsers(dest="ws_cmd", required=True)
+
+    p_ws_create = ws_sub.add_parser("create", help="Create a CoW workspace for ticket <N>")
+    p_ws_create.add_argument("ticket", help="issue number (e.g. 118 or #118)")
+    p_ws_create.add_argument("--project", default=default_project, help="repository root")
+    p_ws_create.add_argument("--base", default=None, help="base commit/ref override (default: HEAD)")
+    p_ws_create.add_argument("--force", action="store_true", help="replace existing workspace")
+    p_ws_create.set_defaults(fn=cmd_ws_create)
+
+    p_ws_diff = ws_sub.add_parser("diff", help="Compute deterministic diff and changeset for workspace")
+    p_ws_diff.add_argument("ticket", nargs="?", default=None, help="issue number (e.g. 118 or #118)")
+    p_ws_diff.add_argument("--ws-dir", default=None, help="explicit workspace path under <project>/.ws/")
+    p_ws_diff.add_argument("--project", default=default_project, help="repository root")
+    p_ws_diff.set_defaults(fn=cmd_ws_diff)
+
+    p_ws_status = ws_sub.add_parser("status", help="Inspect one or all workspaces under <project>/.ws/")
+    p_ws_status.add_argument("ticket", nargs="?", default=None, help="optional issue number")
+    p_ws_status.add_argument("--project", default=default_project, help="repository root")
+    p_ws_status.set_defaults(fn=cmd_ws_status)
+
+    p_ws_clean = ws_sub.add_parser("clean", help="Safely remove a workspace inside <project>/.ws/")
+    p_ws_clean.add_argument("ticket", nargs="?", default=None, help="issue number (e.g. 118 or #118)")
+    p_ws_clean.add_argument("--path", default=None, help="explicit workspace path under <project>/.ws/")
+    p_ws_clean.add_argument("--project", default=default_project, help="repository root")
+    p_ws_clean.set_defaults(fn=cmd_ws_clean)
+
+    p_board = sub.add_parser("board", help="Display multi-project Kanban board via CLI or local web UI")
+    p_board.add_argument(
+        "--cli",
+        action="store_true",
+        help="print compact terminal Kanban summary (default)",
+    )
+    p_board.add_argument(
+        "--serve",
+        action="store_true",
+        help="serve local web Kanban UI strictly on 127.0.0.1",
+    )
+    p_board.add_argument(
+        "--port",
+        type=int,
+        default=8765,
+        help="loopback port for --serve (default: 8765)",
+    )
+    p_board.add_argument("--repo", default=None, help="filter by repository slug (owner/repo)")
+    p_board.add_argument(
+        "--harness",
+        choices=["claude", "agy", "codex", "unknown"],
+        default=None,
+        help="filter by harness (claude, agy, codex)",
+    )
+    p_board.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
+    p_board.set_defaults(fn=cmd_board)
 
     return parser
 
