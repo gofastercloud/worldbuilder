@@ -4,7 +4,7 @@ description: Run a post-build retrospective, log reusable patterns, library note
 argument-hint: "[optional scope or spec #N]"
 ---
 
-Run a concise retrospective after a `/next-all` run, completed spec, or repeated reviewer failure so learnings carry over across projects. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`) as bare standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
+Run a concise retrospective after a `/next-all` run, completed spec, or repeated reviewer failure so learnings carry over across projects. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`) as bare standalone commands — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/abs/path/.local/bin/...` or `~/.local/bin/...`).
 
 1. **Gather signals:**
    - Read `STATUS.md` and recent merged PRs (`agent-gh pr list --state merged --limit 10` or `gh pr list --state merged --limit 10`).

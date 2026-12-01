@@ -5,7 +5,13 @@ disable-model-invocation: true
 argument-hint: "<idea or challenge> [--max N]"
 ---
 
-One-shot `$ARGUMENTS` from idea to merged PRs and retrospective — **only when explicitly invoked by the maintainer**. Never default to this mode on normal `/spec` or `/next` requests. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-install`, `make verify`) as bare standalone commands (using `-C <dir>`, `--repo <owner/repo>`, and `--body-file <file>` as needed) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/Users/.../.local/bin/...` or `~/.local/bin/...`).
+One-shot `$ARGUMENTS` from idea to merged PRs and retrospective — **only when explicitly invoked by the maintainer**. Never default to this mode on normal `/spec` or `/next` requests. Always invoke allowlisted commands (`agent-git`, `agent-gh`, `agency-kb`, `agency-gtq`, `agency-ops`, `agency-install`, `make verify`) as bare standalone commands (using `-C <dir>`, `--repo <owner/repo>`, and `--body-file <file>` as needed) — never pipe (`|`), chain (`&&`, `;`, `||`), use `cd ... &&` or `$(...)`, prefix with `VAR=`, or use full binary paths (`/abs/path/.local/bin/...` or `~/.local/bin/...`).
+
+## Routing by runtime
+
+- **Antigravity:** pair `/full-auto` with `/goal` to prevent premature stops across the outer phases (Research → Spec & Tickets → `/next-all` → `/retro`). `/next-all` dispatches `.agents/workflows/next_batch.py` (`run_all: true`). For optional post-ship PR/CI monitoring, schedule bare `agency-ops watch` (falling back to `python3 -I .agents/ops.py watch` when `agency-ops` is absent) via `/schedule`.
+- **Claude Code:** drive the outer phases sequentially using `agency-kb`, `scout`, `agent-gh`, and `/next-all` (`agency-ops`). For optional post-ship PR/CI monitoring, run bare `agency-ops watch` (falling back to `python3 -I .agents/ops.py watch`) via `/loop`.
+- **Codex:** drive the outer phases via bare `agency-ops` (`python3 -I .agents/ops.py` fallback), `agent-gh`, and `agent-git`, using Codex cron if optional post-ship `agency-ops watch` monitoring is required.
 
 ## 1. Research & Design (no grill pause)
 1. **Consult the knowledge base:** run bare `agency-kb search "<keywords>" --top 5` (or `agency-kb list`; falling back to `python3 .agents/kb.py search ...` only when `agency-kb` is absent) to pull in proven patterns, library notes, and past pitfalls.

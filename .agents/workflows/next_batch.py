@@ -1,16 +1,19 @@
+# ruff: noqa
 """Antigravity run_workflow batch script for /next and /next-all.
 
 Installed to .agents/workflows/next_batch.py by install.py.
 Uses top-level await with Antigravity's workflow primitives (agent, parallel).
-Environment overrides:
-  AGENCY_PROJECT_DIR  Repository root (default: ".")
-  AGENCY_BATCH_MAX    Max tickets per batch, 1..3 (default: 2, or 3 when AGENCY_RUN_ALL=1)
-  AGENCY_TOTAL_MAX    Max total tickets across batches (default: 10 for /next-all, else batch max)
-  AGENCY_RUN_ALL      Set to "1" for /next-all continuous batch loop (default: "0")
+Configuration is read from Antigravity's native `args` dict first, with
+environment variable fallbacks:
+  project / AGENCY_PROJECT_DIR  Repository root (default: ".")
+  batch_max / AGENCY_BATCH_MAX  Max tickets per batch, 1..3 (default: 2, or 3 when run_all=True)
+  total_max / AGENCY_TOTAL_MAX  Max total tickets across batches (default: 10 for /next-all, else batch_max)
+  run_all / AGENCY_RUN_ALL      Set to True/"1" for /next-all continuous batch loop (default: False)
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
@@ -19,11 +22,34 @@ import sys
 from pathlib import Path
 from typing import Any
 
-PROJECT = Path(os.environ.get("AGENCY_PROJECT_DIR", ".")).resolve()
-RUN_ALL = os.environ.get("AGENCY_RUN_ALL", "0").strip().lower() in {"1", "true", "yes"}
+_raw_args = globals().get("args")
+ARGS: dict[str, Any] = _raw_args if isinstance(_raw_args, dict) else {}
+
+
+def _arg_value(arg_key: str, env_key: str, default: Any = None) -> Any:
+    if arg_key in ARGS:
+        val = ARGS[arg_key]
+        if val is not None and (not isinstance(val, str) or val.strip() != ""):
+            return val
+    env_val = os.environ.get(env_key)
+    if env_val is not None and env_val.strip() != "":
+        return env_val
+    return default
+
+
+def _as_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    return str(val).strip().lower() in {"1", "true", "yes"}
+
+
+PROJECT = Path(str(_arg_value("project", "AGENCY_PROJECT_DIR", "."))).resolve()
+RUN_ALL = _as_bool(_arg_value("run_all", "AGENCY_RUN_ALL", "0"))
 DEFAULT_BATCH_MAX = 3 if RUN_ALL else 2
-MAX_PER_BATCH = max(1, min(3, int(os.environ.get("AGENCY_BATCH_MAX", str(DEFAULT_BATCH_MAX)))))
-MAX_TOTAL = max(1, int(os.environ.get("AGENCY_TOTAL_MAX", "10" if RUN_ALL else str(MAX_PER_BATCH))))
+MAX_PER_BATCH = max(1, min(3, int(_arg_value("batch_max", "AGENCY_BATCH_MAX", str(DEFAULT_BATCH_MAX)))))
+MAX_TOTAL = max(1, int(_arg_value("total_max", "AGENCY_TOTAL_MAX", "10" if RUN_ALL else str(MAX_PER_BATCH))))
 MAX_HUMAN_REVIEW_DRAFTS = 3
 
 # Medium-default tiering: interactive agy & M-ticket implementer/reviewer use `inherit` (medium),
@@ -251,6 +277,110 @@ def _findings_from_precheck(precheck: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+async def _precheck_and_review(item: dict[str, Any]) -> dict[str, Any]:
+    """Run precheck -> reviewer -> retry #2 for one work item."""
+    ticket = item["ticket"]
+    num = int(ticket["number"])
+    impl = _parse_agent_result(item.get("impl"))
+    branch = str(impl.get("branch") or "").strip()
+    blocked_msg = str(impl.get("blocked") or "").strip()
+
+    if blocked_msg or not branch:
+        return {
+            "ticket": ticket,
+            "num": num,
+            "branch": branch,
+            "passed": False,
+            "reason": blocked_msg or "missing branch",
+        }
+
+    review_reason = ""
+    findings: list[dict[str, Any]] = []
+
+    for attempt in (1, 2):
+        if attempt == 2:
+            _enter_phase(f"Retry #{num}")
+            raw_retry = await agent(  # type: ignore[name-defined]  # noqa: F821
+                _implementer_prompt(
+                    ticket,
+                    item["packed"],
+                    attempt=2,
+                    branch=branch,
+                    findings=findings,
+                ),
+                role="implementer",
+                workspace="share",
+                model=model_for_ticket(ticket, attempt=2),
+                schema=IMPLEMENTER_SCHEMA,
+            )
+            retry_impl = _parse_agent_result(raw_retry)
+            retry_blocked = str(retry_impl.get("blocked") or "").strip()
+            if retry_blocked:
+                review_reason = retry_blocked
+                break
+            branch = str(retry_impl.get("branch") or branch).strip()
+
+        precheck = await asyncio.to_thread(
+            _run_json,
+            [
+                sys.executable,
+                "-I",
+                precheck_py,
+                "--ticket",
+                str(num),
+                "--branch",
+                branch,
+                "--project",
+                str(PROJECT),
+            ],
+            allow_nonzero=True,
+        )
+        if not precheck.get("passed"):
+            findings = _findings_from_precheck(precheck)
+            review_reason = "; ".join(str(b) for b in (precheck.get("blockers") or ["precheck failed"]))
+            await asyncio.to_thread(_record_verdict, gtq_py, num, attempt, "FAIL", review_reason)
+            continue
+
+        raw_rev = await agent(  # type: ignore[name-defined]  # noqa: F821
+            _reviewer_prompt(ticket, branch, precheck),
+            role="reviewer",
+            model=REVIEWER_MODEL,
+            schema=REVIEWER_SCHEMA,
+        )
+        review = _parse_agent_result(raw_rev)
+        verdict = str(review.get("verdict") or "FAIL").upper()
+        review_reason = str(review.get("reason") or verdict)
+        raw_findings = review.get("findings")
+        findings = raw_findings if isinstance(raw_findings, list) and raw_findings else []
+        await asyncio.to_thread(_record_verdict, gtq_py, num, attempt, verdict, review_reason)
+
+        if verdict == "PASS":
+            return {
+                "ticket": ticket,
+                "num": num,
+                "branch": branch,
+                "passed": True,
+                "reason": review_reason,
+            }
+        if not findings:
+            findings = [
+                {
+                    "severity": "major",
+                    "location": "review",
+                    "problem": review_reason,
+                    "fix": "Address reviewer feedback and re-verify.",
+                }
+            ]
+
+    return {
+        "ticket": ticket,
+        "num": num,
+        "branch": branch,
+        "passed": False,
+        "reason": review_reason or "reviewer FAIL",
+    }
+
+
 ops_py = _tool_script("ops.py")
 precheck_py = _tool_script("precheck.py")
 repomap_py = _tool_script("repomap.py")
@@ -296,100 +426,26 @@ while processed < MAX_TOTAL:
         ),
     )
 
-    _enter_phase("Precheck & Review")
-    halted = False
     for item, raw_impl in zip(work_items, impl_outputs):
-        ticket = item["ticket"]
-        num = int(ticket["number"])
-        impl = _parse_agent_result(raw_impl)
-        branch = str(impl.get("branch") or "").strip()
-        blocked_msg = str(impl.get("blocked") or "").strip()
+        item["impl"] = raw_impl
 
-        if blocked_msg or not branch:
+    _enter_phase("Precheck & Review")
+    review_results = await parallel(  # type: ignore[name-defined]  # noqa: F821
+        work_items,
+        _precheck_and_review,
+    )
+
+    halted = False
+    for outcome in review_results:
+        num = int(outcome["num"])
+        if not outcome.get("passed"):
             _mark_needs_human(num)
-            needs_human.append({"ticket": num, "reason": blocked_msg or "missing branch"})
+            needs_human.append({"ticket": num, "reason": str(outcome.get("reason") or "reviewer FAIL")})
             halted = True
             continue
 
-        passed_review = False
-        review_reason = ""
-        findings: list[dict[str, Any]] = []
-
-        for attempt in (1, 2):
-            if attempt == 2:
-                _enter_phase(f"Retry #{num}")
-                raw_retry = await agent(  # type: ignore[name-defined]  # noqa: F821
-                    _implementer_prompt(
-                        ticket,
-                        item["packed"],
-                        attempt=2,
-                        branch=branch,
-                        findings=findings,
-                    ),
-                    role="implementer",
-                    workspace="share",
-                    model=model_for_ticket(ticket, attempt=2),
-                    schema=IMPLEMENTER_SCHEMA,
-                )
-                retry_impl = _parse_agent_result(raw_retry)
-                retry_blocked = str(retry_impl.get("blocked") or "").strip()
-                if retry_blocked:
-                    review_reason = retry_blocked
-                    break
-                branch = str(retry_impl.get("branch") or branch).strip()
-
-            precheck = _run_json(
-                [
-                    sys.executable,
-                    "-I",
-                    precheck_py,
-                    "--ticket",
-                    str(num),
-                    "--branch",
-                    branch,
-                    "--project",
-                    str(PROJECT),
-                ],
-                allow_nonzero=True,
-            )
-            if not precheck.get("passed"):
-                findings = _findings_from_precheck(precheck)
-                review_reason = "; ".join(str(b) for b in (precheck.get("blockers") or ["precheck failed"]))
-                _record_verdict(gtq_py, num, attempt, "FAIL", review_reason)
-                continue
-
-            raw_rev = await agent(  # type: ignore[name-defined]  # noqa: F821
-                _reviewer_prompt(ticket, branch, precheck),
-                role="reviewer",
-                model=REVIEWER_MODEL,
-                schema=REVIEWER_SCHEMA,
-            )
-            review = _parse_agent_result(raw_rev)
-            verdict = str(review.get("verdict") or "FAIL").upper()
-            review_reason = str(review.get("reason") or verdict)
-            raw_findings = review.get("findings")
-            findings = raw_findings if isinstance(raw_findings, list) and raw_findings else []
-            _record_verdict(gtq_py, num, attempt, verdict, review_reason)
-
-            if verdict == "PASS":
-                passed_review = True
-                break
-            if not findings:
-                findings = [
-                    {
-                        "severity": "major",
-                        "location": "review",
-                        "problem": review_reason,
-                        "fix": "Address reviewer feedback and re-verify.",
-                    }
-                ]
-
-        if not passed_review:
-            _mark_needs_human(num)
-            needs_human.append({"ticket": num, "reason": review_reason or "reviewer FAIL"})
-            halted = True
-            continue
-
+        branch = str(outcome["branch"])
+        review_reason = str(outcome["reason"] or "PASS")
         _enter_phase(f"Ship #{num}")
         ship_res = _run_json(
             [
