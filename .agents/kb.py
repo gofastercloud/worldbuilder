@@ -74,8 +74,9 @@ def _parse_frontmatter(text: str) -> tuple[dict[str, str], str]:
 def load_notes(root: Path) -> list[Note]:
     if not root.is_dir():
         return []
+    search_root = root.resolve() if root.is_symlink() else root
     notes: list[Note] = []
-    for path in sorted(root.rglob("*.md")):
+    for path in sorted(search_root.rglob("*.md")):
         if path.name.startswith("."):
             continue
         try:
@@ -136,7 +137,9 @@ def add_note(
     if kind not in KINDS:
         raise ValueError(f"kind must be one of {', '.join(KINDS)}, got {kind!r}")
     if root.is_symlink():
-        raise ValueError(f"refusing to write to symlinked KB root: {root}")
+        if not root.is_dir():
+            raise ValueError(f"refusing to write to broken or non-directory symlinked KB root: {root}")
+        root = root.resolve()
     folder = root / f"{kind}s"
     if folder.is_symlink():
         raise ValueError(f"refusing to write to symlinked KB folder: {folder}")

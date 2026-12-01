@@ -26,3 +26,9 @@ Never declare UI work done from unit tests or HTML source alone:
 1. Render the page locally and capture a screenshot (desktop + mobile viewport if responsive).
 2. **Inspect the rendered screenshot directly** (check alignment, contrast, overflow, spacing, and visual hierarchy) and fix any defects before handing off to `reviewer`.
 3. Include the screenshot path or visual check summary in the ticket/PR notes so `reviewer` can verify the rendered output too.
+
+## 5. Runtime-Native Visual Capture
+Choose the capture mechanism native to your runtime:
+- **Antigravity:** invoke the `/browser` subagent to render the local URL at desktop and mobile viewports and inspect the captured screenshots.
+- **Claude Code:** use Playwright MCP or Chrome DevTools MCP (falling back to headless Playwright CLI when no browser MCP is attached) to capture and inspect desktop and mobile views.
+- **Codex:** run headless Playwright CLI (for example `npx playwright screenshot`) to capture desktop and mobile screenshots, then open and inspect the rendered image files directly.

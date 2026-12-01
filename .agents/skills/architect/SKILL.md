@@ -7,6 +7,11 @@ argument-hint: "[optional path or subsystem]"
 
 Survey the codebase (or `$ARGUMENTS` if supplied) for architectural friction and **deepening opportunities**. **Do not edit product code in this session** — output concrete candidates ready to turn into `/spec` tickets.
 
+## Routing by runtime
+
+- **Antigravity (`run_workflow`):** execute `.agents/workflows/architect_audit.py` via `run_workflow` passing `Args` (`path` from `$ARGUMENTS` if supplied, `days` default `90`, `max_hotspots` default `5` [3–5], `project`). It computes git-churn hotspots deterministically via `git log`, fans out `await parallel(...)` over read-only `scout` hotspot audit agents with strict JSON schema (`file`, `symptom`, `deepening_move`, `risk`, `size`), and prints `ARCHITECT_SUMMARY`. Rank the returned candidates and present the top 3–5 to the maintainer (never editing product code).
+- **Claude Code / Codex:** run the `git log` churn survey below and spawn parallel read-only `scout` subagents (or Codex read-only equivalents) across the top 3–5 hotspots to inspect immediate callers/tests and evaluate each candidate with the same module-depth criteria and output fields (`file:line` symptom, deepening move, `risk`, `size` `S`/`M`/`L`).
+
 ## 1. Locate Hotspots
 1. Check recent git churn (`git log --since="90 days ago" --name-only --pretty=format: | sort | uniq -c | sort -rn | head -25`) to prioritise files that actually change often.
 2. Use `scout` to inspect the top 3–5 hotspots and their immediate callers/tests.

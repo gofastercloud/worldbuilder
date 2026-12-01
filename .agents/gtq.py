@@ -936,6 +936,19 @@ PROTECTED_PATH = re.compile(
     r"|(?:^|/)\.mcp\.json$"
     r"|(?:^|/)(?:AGENTS|CLAUDE|CLAUDE\.local|STATUS)\.md$"
 )
+# Repo-relative diff paths (`git diff --name-only`): anchor root-only harness/CI/git
+# directories so template source files like `harness/.claude/hooks/gtq.py` in
+# `groundhog-agency` aren't flagged as root `.claude/` protected paths.
+DIFF_PROTECTED_PATH = re.compile(
+    r"^\.claude/(?!worktrees/)"
+    r"|^\.agents(?:/|$)"
+    r"|^\.git(?:/|$)"
+    r"|^\.github/"
+    r"|^\.agency(?:/|$)"
+    r"|^\.mcp\.json$"
+    r"|^(?:AGENTS|CLAUDE|CLAUDE\.local|STATUS)\.md$"
+    r"|/(?:AGENTS|CLAUDE|CLAUDE\.local)\.md$"
+)
 PROTECTED_IN_CMD = re.compile(
     r"\.claude/(?!worktrees)|\.claude\b(?!/worktrees)|\.agents(?:/|\b)|\.git/|\.github|\.agency|\.mcp\.json"
     r"|AGENTS\.md|CLAUDE(?:\.local)?\.md|STATUS\.md"
@@ -1052,7 +1065,7 @@ def diff_problems(project: Path, base: str, branch: str) -> list[str]:
     """What in base...branch the orchestrator must never push without the maintainer."""
     problems: list[str] = []
     for line in _git(project, "diff", "--name-only", "--no-renames", f"{base}...{branch}").splitlines():
-        if PROTECTED_PATH.search(line):
+        if DIFF_PROTECTED_PATH.search(line):
             problems.append(f"protected path {line}")
     for line in _git(project, "diff", "--summary", f"{base}...{branch}").splitlines():
         if re.search(r"mode (?:120000|160000)|mode change", line):
