@@ -96,28 +96,40 @@
     </section>
 
     <!-- EDITORIAL PILLARS -->
-    <section class="section container">
+    <section class="section container" id="pillars">
       <div class="section-head">
         <h2>Built like an obsessive archivist with a particle accelerator.</h2>
       </div>
       <div class="pillars-grid">
-        <article class="card pillar">
-          <span class="pillar-index">01 · Causality</span>
-          <h3>Truth Chains &amp; Memory Chains</h3>
+        <article class="pillar">
+          <div class="pillar-meta">
+            <span class="pillar-index">01</span>
+            <span class="pillar-domain">Causality</span>
+          </div>
+          <h3>Truth &amp; Memory Chains</h3>
           <p>Events record <code>caused_by</code> and <code>leads_to</code>. Myths, songs, and taboos live as <strong>traditions</strong> that descend from real events and distort them over centuries—so your people can believe a lie while you still know the truth.</p>
         </article>
-        <article class="card pillar">
-          <span class="pillar-index">02 · Constraints</span>
-          <h3>The Magic Yes/No Gate</h3>
+        <article class="pillar">
+          <div class="pillar-meta">
+            <span class="pillar-index">02</span>
+            <span class="pillar-domain">Constraints</span>
+          </div>
+          <h3>The Magic Gate</h3>
           <p>Set <code>world_flags.magic.present: false</code> and nothing supernatural sneaks into your hard sci-fi or historical world—not in lore, not in prose, and not in your generated artwork. The validator enforces it.</p>
         </article>
-        <article class="card pillar">
-          <span class="pillar-index">03 · Sequence</span>
-          <h3>Physics-First Generation Order</h3>
+        <article class="pillar">
+          <div class="pillar-meta">
+            <span class="pillar-index">03</span>
+            <span class="pillar-domain">Sequence</span>
+          </div>
+          <h3>Physics-First Generation</h3>
           <p>Geography and climate first, then resources, peoples, economy, history, and folklore. Cities sit where food and trade routes justify them. Rivers never flow uphill.</p>
         </article>
-        <article class="card pillar">
-          <span class="pillar-index">04 · Runtime</span>
+        <article class="pillar">
+          <div class="pillar-meta">
+            <span class="pillar-index">04</span>
+            <span class="pillar-domain">Runtime</span>
+          </div>
           <h3>Zero Runtime Dependencies</h3>
           <p>Just plain Markdown and YAML files and Python 3.9+ stdlib scripts (PyYAML is vendored). No database, no Docker stack, no server—runs natively inside desktop agent sandboxes.</p>
         </article>
@@ -131,20 +143,20 @@
         <p class="section-sub">WorldBuilder ships dual manifests (<code>plugin.json</code> + <code>.claude-plugin/plugin.json</code>), portable relative skill paths, and dual OAuth MCP configs so it works natively everywhere.</p>
       </div>
 
-      <div class="agent-switcher card">
+      <div class="agent-ledger">
         <div class="agent-tabs" role="tablist" aria-label="Agent install instructions">
-          <button type="button" class="agent-tab active" role="tab" aria-selected="true" data-agent="agy">
+          <button type="button" class="agent-tab active" id="tab-agy" role="tab" aria-selected="true" aria-controls="agent-panel" tabindex="0" data-agent="agy">
             Antigravity (Gemini)
           </button>
-          <button type="button" class="agent-tab" role="tab" aria-selected="false" data-agent="claude">
+          <button type="button" class="agent-tab" id="tab-claude" role="tab" aria-selected="false" aria-controls="agent-panel" tabindex="-1" data-agent="claude">
             Claude Code &amp; Cowork
           </button>
-          <button type="button" class="agent-tab" role="tab" aria-selected="false" data-agent="codex">
+          <button type="button" class="agent-tab" id="tab-codex" role="tab" aria-selected="false" aria-controls="agent-panel" tabindex="-1" data-agent="codex">
             Codex / ChatGPT
           </button>
         </div>
 
-        <div class="agent-panel" id="agent-panel">
+        <div class="agent-panel" id="agent-panel" role="tabpanel" aria-labelledby="tab-agy" tabindex="0">
           <!-- Populated by app.js -->
         </div>
       </div>
@@ -263,7 +275,7 @@ By model:
       <div class="section-head">
         <h2>15 modular skills. Load only what you're building.</h2>
       </div>
-      <div class="skills-grid" id="skills-grid"></div>
+      <ol class="skills-index" id="skills-grid"></ol>
     </section>
 
     <!-- CTA BANNER -->
