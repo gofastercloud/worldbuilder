@@ -145,7 +145,94 @@ def _emit_board_event(project: Path, *, repo_slug: str | None = None, **kwargs: 
         return
     with suppress(Exception):
         slug = (repo_slug or "").strip() or board.detect_repo_slug(project)
-        board.record_event(repo_slug=slug, **kwargs)
+        board.record_event(repo_slug=slug, project=project, **kwargs)
+
+
+def _ensure_repo_policy(
+    project: Path,
+    *,
+    repo_slug: str | None = None,
+    policy: str | None = None,
+    agency_dir: Path | str | None = None,
+) -> str:
+    board = _load_board()
+    if board is None:
+        return "unknown"
+    with suppress(Exception):
+        slug = (repo_slug or "").strip() or board.detect_repo_slug(project)
+        stored = board.get_repo_policy(slug, agency_dir=agency_dir)
+        explicit = (policy or "").strip().lower()
+        if explicit in {"autonomous", "human-review"}:
+            if stored != explicit:
+                board.register_repo(project, slug=slug, policy=explicit, agency_dir=agency_dir)
+            return explicit
+        if stored in {"autonomous", "human-review"}:
+            return stored
+        resolved = detect_repo_policy(project, slug=slug)
+        board.register_repo(project, slug=slug, policy=resolved, agency_dir=agency_dir)
+        return resolved
+    return "unknown"
+
+
+def register_repo(
+    project: Path,
+    *,
+    slug: str | None = None,
+    policy: str | None = None,
+    agency_dir: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Register `project` in `~/.agency/repos.json` and `board.db`, resolving unknown policy."""
+    board = _load_board()
+    if board is None:
+        return None
+    resolved_slug = (slug or "").strip() or board.detect_repo_slug(project)
+    resolved_policy = (policy or "").strip().lower()
+    if resolved_policy not in {"autonomous", "human-review"}:
+        resolved_policy = detect_repo_policy(project, slug=resolved_slug)
+    return dict(
+        board.register_repo(
+            project,
+            slug=resolved_slug,
+            policy=resolved_policy,
+            agency_dir=agency_dir,
+        )
+    )
+
+
+def _backfill_unknown_repo_policies(*, agency_dir: Path | str | None = None) -> None:
+    board = _load_board()
+    if board is None:
+        return
+    candidates: dict[str, Path] = {}
+    with suppress(Exception):
+        for item in board.load_repos(agency_dir=agency_dir):
+            slug = str(item.get("slug") or "").strip()
+            raw_path = str(item.get("path") or "").strip()
+            pol = str(item.get("policy") or "").strip().lower()
+            if slug and raw_path and pol not in {"autonomous", "human-review"}:
+                candidates[slug] = Path(raw_path)
+    with suppress(Exception):
+        root = board.agency_home(agency_dir)
+        db_path = root / "board.db"
+        if db_path.exists() and not db_path.is_symlink():
+            conn = board.open_db(agency_dir=agency_dir)
+            try:
+                rows = conn.execute(
+                    "SELECT slug, path, policy FROM repos WHERE policy NOT IN ('autonomous', 'human-review')"
+                ).fetchall()
+                for slug, raw_path, _pol in rows:
+                    s = str(slug or "").strip()
+                    p = str(raw_path or "").strip()
+                    if s and p:
+                        candidates.setdefault(s, Path(p))
+            finally:
+                conn.close()
+    for slug, repo_path in candidates.items():
+        if not repo_path.is_dir():
+            continue
+        with suppress(Exception):
+            resolved = detect_repo_policy(repo_path, slug=slug)
+            board.register_repo(repo_path, slug=slug, policy=resolved, agency_dir=agency_dir)
 
 
 def _mark_board_synced(project: Path, *, repo_slug: str | None = None) -> None:
@@ -154,7 +241,8 @@ def _mark_board_synced(project: Path, *, repo_slug: str | None = None) -> None:
         return
     with suppress(Exception):
         slug = (repo_slug or "").strip() or board.detect_repo_slug(project)
-        board.mark_repo_synced(slug, project)
+        policy = _ensure_repo_policy(project, repo_slug=slug)
+        board.mark_repo_synced(slug, project, policy=policy)
 
 
 @dataclass(frozen=True)
@@ -494,7 +582,12 @@ def _extract_ticket_from_pr(pr: dict[str, Any]) -> int | None:
     return None
 
 
-def _sync_one(project: Path, *, repo_slug: str | None = None) -> dict[str, Any]:
+def _sync_one(
+    project: Path,
+    *,
+    repo_slug: str | None = None,
+    harness: str | None = None,
+) -> dict[str, Any]:
     git_bin = _resolve_bin("agent-git", "git")
     gh_bin = _resolve_bin("agent-gh", "gh")
 
@@ -535,6 +628,7 @@ def _sync_one(project: Path, *, repo_slug: str | None = None) -> dict[str, Any]:
                         ticket=ticket,
                         event="needs_human",
                         title=str(pr.get("title") or ""),
+                        harness=harness,
                         pr_url=str(pr.get("url") or ""),
                     )
                 failed_prs.append(
@@ -551,6 +645,7 @@ def _sync_one(project: Path, *, repo_slug: str | None = None) -> dict[str, Any]:
                     ticket=ticket,
                     event="shipped",
                     title=str(pr.get("title") or ""),
+                    harness=harness,
                     pr_url=str(pr.get("url") or ""),
                 )
 
@@ -583,6 +678,7 @@ def _sync_one(project: Path, *, repo_slug: str | None = None) -> dict[str, Any]:
                     ticket=raw_num,
                     event="claimed",
                     title=str(issue.get("title") or ""),
+                    harness=harness,
                 )
 
     _mark_board_synced(project, repo_slug=repo_slug)
@@ -596,54 +692,64 @@ def _sync_one(project: Path, *, repo_slug: str | None = None) -> dict[str, Any]:
 
 
 def cmd_sync(args: argparse.Namespace) -> int:
+    harness = getattr(args, "harness", None)
     if getattr(args, "all", False):
         board = _load_board()
         if board is None:
             raise RuntimeError("board.py is unavailable; cannot read ~/.agency/repos.json")
         registered = board.load_repos()
-        results: list[dict[str, Any]] = []
-        all_ok = True
-        for entry in registered:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _sync_entry(entry: dict[str, Any]) -> tuple[bool, dict[str, Any]]:
             raw_path = str(entry.get("path") or "")
             slug = str(entry.get("slug") or "")
             repo_path = Path(raw_path)
             if not raw_path or not repo_path.is_dir():
-                all_ok = False
-                results.append(
+                return (
+                    False,
                     {
                         "slug": slug,
                         "path": raw_path,
                         "ok": False,
                         "error": "repository path not found",
-                    }
+                    },
                 )
-                continue
             try:
-                summary = _sync_one(repo_path.resolve(), repo_slug=slug or None)
+                summary = _sync_one(repo_path.resolve(), repo_slug=slug or None, harness=harness)
             except (RuntimeError, ValueError, OSError) as exc:
-                all_ok = False
-                results.append(
+                return (
+                    False,
                     {
                         "slug": slug or board.detect_repo_slug(repo_path),
                         "path": str(repo_path.resolve()),
                         "ok": False,
                         "error": str(exc),
-                    }
+                    },
                 )
-            else:
-                results.append(
-                    {
-                        "slug": slug or board.detect_repo_slug(repo_path),
-                        "path": str(repo_path.resolve()),
-                        "ok": True,
-                        **summary,
-                    }
-                )
+            return (
+                True,
+                {
+                    "slug": slug or board.detect_repo_slug(repo_path),
+                    "path": str(repo_path.resolve()),
+                    "ok": True,
+                    **summary,
+                },
+            )
+
+        results: list[dict[str, Any]] = []
+        all_ok = True
+        if registered:
+            workers = min(4, len(registered))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for ok, item in pool.map(_sync_entry, registered):
+                    if not ok:
+                        all_ok = False
+                    results.append(item)
         print(_compact_json({"all": True, "repo_count": len(results), "repos": results}))
         return 0 if all_ok else 1
 
     project = Path(args.project).resolve()
-    print(_compact_json(_sync_one(project)))
+    print(_compact_json(_sync_one(project, harness=harness)))
     return 0
 
 
@@ -746,7 +852,13 @@ def cmd_claim(args: argparse.Namespace) -> int:
         ],
         cwd=project,
     )
-    _emit_board_event(project, ticket=ticket, event="claimed")
+    _emit_board_event(
+        project,
+        ticket=ticket,
+        event="claimed",
+        harness=getattr(args, "harness", None),
+        turns=getattr(args, "turns", None),
+    )
     print(
         _compact_json(
             {
@@ -797,22 +909,22 @@ def _policy_from_config(slug: str) -> str | None:
     return pol if pol in {"autonomous", "human-review"} else None
 
 
-def detect_repo_policy(project: Path) -> str:
+def detect_repo_policy(project: Path, *, slug: str | None = None) -> str:
     """Return `autonomous` or `human-review` from `groundhog agent-git status` or config."""
-    slug = detect_github_slug(project)
-    if not slug:
+    resolved_slug = (slug or "").strip() or detect_github_slug(project)
+    if not resolved_slug:
         return "autonomous"
     groundhog_bin = shutil.which("groundhog")
     if groundhog_bin:
         try:
             out = _run([groundhog_bin, "agent-git", "status"], cwd=project, timeout=15)
-            pol = _policy_from_status_output(out, slug)
+            pol = _policy_from_status_output(out, resolved_slug)
             if pol is not None:
                 return pol
             return "autonomous"
         except RuntimeError:
             pass
-    return _policy_from_config(slug) or "autonomous"
+    return _policy_from_config(resolved_slug) or "autonomous"
 
 
 def _validate_branch_name(branch: str, default_branch: str) -> None:
@@ -1138,12 +1250,23 @@ def cmd_ship(args: argparse.Namespace) -> int:
             os.unlink(tmp_name)
 
     pr_ref = _extract_pr_ref(pr_url, branch)
+    harness = getattr(args, "harness", None)
+    turns = getattr(args, "turns", None)
+    _ensure_repo_policy(project, policy=policy)
     merged_queued = False
     if policy == "autonomous":
         _run([gh_bin, "pr", "merge", "--squash", "--auto", "--delete-branch", pr_ref], cwd=project)
         merged_queued = True
         _run([gh_bin, "issue", "edit", "--remove-label", "in-progress", str(ticket)], cwd=project)
-        _emit_board_event(project, ticket=ticket, event="shipped", title=title, pr_url=pr_url)
+        _emit_board_event(
+            project,
+            ticket=ticket,
+            event="shipped",
+            title=title,
+            harness=harness,
+            turns=turns,
+            pr_url=pr_url,
+        )
     else:
         _run(
             [
@@ -1158,7 +1281,15 @@ def cmd_ship(args: argparse.Namespace) -> int:
             ],
             cwd=project,
         )
-        _emit_board_event(project, ticket=ticket, event="needs_human", title=title, pr_url=pr_url)
+        _emit_board_event(
+            project,
+            ticket=ticket,
+            event="needs_human",
+            title=title,
+            harness=harness,
+            turns=turns,
+            pr_url=pr_url,
+        )
 
     ws_cleaned = False
     if ws_dir is not None:
@@ -1782,8 +1913,22 @@ def cmd_board(args: argparse.Namespace) -> int:
     if args.cli and args.serve:
         raise ValueError("cannot combine --cli and --serve")
     board_ui = _load_board_ui()
+    if args.status:
+        info = board_ui.daemon_status(agency_dir=args.agency_dir)
+        print(_compact_json(info))
+        return 0 if info["running"] else 1
+    if args.stop:
+        info = board_ui.stop_daemon(agency_dir=args.agency_dir)
+        print(_compact_json(info))
+        return 0
+    _backfill_unknown_repo_policies(agency_dir=args.agency_dir)
     if args.serve:
-        return int(board_ui.serve_board(port=args.port, agency_dir=args.agency_dir))
+        if args.foreground:
+            return int(board_ui.serve_board(port=args.port, agency_dir=args.agency_dir))
+        info = board_ui.start_daemon(port=args.port, agency_dir=args.agency_dir)
+        note = "already running" if info.get("already_running") else "started"
+        print(f"groundhog-agency board {note}: {info['url']} (pid {info['pid']}, log {info['log']})")
+        return 0
     state = board_ui.load_board_state(
         agency_dir=args.agency_dir,
         repo=args.repo,
@@ -1808,6 +1953,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="sync all repositories registered in ~/.agency/repos.json",
     )
+    p_sync.add_argument(
+        "--harness",
+        choices=["claude", "agy", "codex", "unknown"],
+        default=None,
+        help="explicit harness attribution for board telemetry",
+    )
     p_sync.set_defaults(fn=cmd_sync)
 
     p_pick = sub.add_parser("pick", help="Select unblocked, prioritised, file-disjoint tickets")
@@ -1819,6 +1970,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim = sub.add_parser("claim", help="Swap ready-for-agent for in-progress on ticket <N>")
     p_claim.add_argument("ticket", help="issue number (e.g. 32 or #32)")
     p_claim.add_argument("--project", default=default_project, help="repository root")
+    p_claim.add_argument(
+        "--harness",
+        choices=["claude", "agy", "codex", "unknown"],
+        default=None,
+        help="explicit harness attribution for board telemetry",
+    )
+    p_claim.add_argument("--turns", type=int, default=None, help="optional turn count for board telemetry")
     p_claim.set_defaults(fn=cmd_claim)
 
     p_ship = sub.add_parser("ship", help="Validate diff, push branch, open PR, and update labels")
@@ -1841,6 +1999,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="override detected repo policy",
     )
+    p_ship.add_argument(
+        "--harness",
+        choices=["claude", "agy", "codex", "unknown"],
+        default=None,
+        help="explicit harness attribution for board telemetry",
+    )
+    p_ship.add_argument("--turns", type=int, default=None, help="optional turn count for board telemetry")
     p_ship.set_defaults(fn=cmd_ship)
 
     p_watch = sub.add_parser("watch", help="Check open agent-authored or specific PRs without pulling")
@@ -1915,8 +2080,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_board.add_argument(
         "--serve",
         action="store_true",
-        help="serve local web Kanban UI strictly on 127.0.0.1",
+        help="serve local web Kanban UI strictly on 127.0.0.1 (background daemon by default)",
     )
+    p_board.add_argument(
+        "--foreground",
+        action="store_true",
+        help="run --serve attached in the foreground instead of daemonising",
+    )
+    p_board.add_argument("--stop", action="store_true", help="stop the background Kanban daemon")
+    p_board.add_argument("--status", action="store_true", help="show background Kanban daemon status")
     p_board.add_argument(
         "--port",
         type=int,
