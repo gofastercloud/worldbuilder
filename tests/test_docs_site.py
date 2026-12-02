@@ -61,10 +61,10 @@ def test_pillars_render_four_editorial_sections_without_card_chrome() -> None:
     pillars_html = pillars_match.group(1)
 
     for expected_title in (
-        "Truth &amp; Memory Chains",
-        "The Magic Gate",
-        "Physics-First Generation",
-        "Zero Runtime Dependencies",
+        "Truth and memory chains",
+        "The magic gate",
+        "Physics-first generation",
+        "Zero runtime dependencies",
     ):
         assert expected_title in pillars_html
 
