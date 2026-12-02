@@ -16,7 +16,7 @@ Rewrite `STATUS.md` (≤40 lines; replace stale content; use repo-relative paths
 
 Then:
 1. Ensure every key decision lives in an issue, PR, or ADR.
-2. Run bare `agency-gtq report --days 1 --by agent_type` (`python3 .agents/gtq.py report --days 1 --by agent_type` fallback) and append `(spend today: $X)` to the Goal line. Invoke allowlisted CLIs (`agency-gtq`, `agency-ops`, `agency-kb`, `agent-git`, `agent-gh`, `agency-install`) as bare standalone commands — never pipe, chain, substitute, prefix `VAR=`, or use full paths.
+2. Run bare `agency-gtq metrics` (`python3 .agents/gtq.py metrics` fallback) and append a brief metrics note (e.g. first-pass rate) to the Goal line. Invoke allowlisted CLIs (`agency-gtq`, `agency-ops`, `agency-kb`, `agent-git`, `agent-gh`, `agency-install`) as bare standalone commands — never pipe, chain, substitute, prefix `VAR=`, or use full paths.
 3. Run bare `agency-ops handoff` (`python3 -I .agents/ops.py handoff` fallback) to spawn a fresh continuation session via `ConversationService/CreateConversation`.
    - When `spawned: true`, end your turn immediately without asking the maintainer to open a new session.
    - Only when `spawned: false`, report: "STATUS.md is current. Start a fresh session to continue." Stop working after handoff.

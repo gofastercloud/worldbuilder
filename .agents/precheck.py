@@ -84,6 +84,7 @@ SKIP_DECORATOR_NAMES = frozenset(
         "unittest.skipUnless",
         "unittest.expectedFailure",
         "skip",
+        "skipif",
         "skipIf",
         "skipUnless",
         "expectedFailure",
@@ -99,8 +100,35 @@ SKIP_CALL_NAMES = frozenset(
         "pytest.mark.skip",
         "pytest.mark.skipif",
         "pytest.mark.xfail",
+        "mark.skip",
+        "mark.skipif",
+        "mark.xfail",
+        "unittest.skip",
+        "unittest.skipIf",
+        "unittest.skipUnless",
+        "unittest.expectedFailure",
     }
 )
+CONDITIONAL_SKIP_NAMES = frozenset(
+    {
+        "pytest.mark.skipif",
+        "mark.skipif",
+        "skipif",
+        "unittest.skipIf",
+        "unittest.skipUnless",
+        "skipIf",
+        "skipUnless",
+    }
+)
+UNITTEST_CONDITIONAL_SKIP_NAMES = frozenset(
+    {
+        "unittest.skipIf",
+        "unittest.skipUnless",
+        "skipIf",
+        "skipUnless",
+    }
+)
+EXEC_FILE_MODES = frozenset({"100644", "100755"})
 SKIP_LINE_RE = re.compile(
     r"^\+\s*(?:@(?:pytest\.mark\.(?:skip|skipif|xfail)"
     r"|unittest\.(?:skip|skipIf|skipUnless|expectedFailure))|pytest\.(?:skip|xfail)\()"
@@ -220,6 +248,7 @@ def parse_expected_files(body: str) -> list[str]:
 
 def fetch_ticket_metadata(ticket_id: str, project: Path) -> tuple[str | None, frozenset[str], str | None]:
     """Fetch a GitHub issue body and label names using ``agent-gh`` (or ``gh`` fallback)."""
+    errors: list[str] = []
     for cli in ("agent-gh", "gh"):
         exe = shutil.which(cli)
         if not exe:
@@ -234,14 +263,16 @@ def fetch_ticket_metadata(ticket_id: str, project: Path) -> tuple[str | None, fr
                 check=False,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
-            return None, frozenset(), f"{cli} failed ({exc})"
+            errors.append(f"{cli} failed ({exc})")
+            continue
         if res.returncode == 0:
             try:
                 data = json.loads(res.stdout or "{}")
             except json.JSONDecodeError:
                 return res.stdout, frozenset(), None
             if not isinstance(data, dict):
-                return None, frozenset(), f"{cli} returned unexpected JSON"
+                errors.append(f"{cli} returned unexpected JSON")
+                continue
             body = str(data.get("body") or "")
             raw_labels = data.get("labels")
             labels: set[str] = set()
@@ -253,7 +284,9 @@ def fetch_ticket_metadata(ticket_id: str, project: Path) -> tuple[str | None, fr
                         labels.add(item.strip().lower())
             return body, frozenset(labels), None
         err = (res.stderr.strip().splitlines() or ["issue view failed"])[-1]
-        return None, frozenset(), f"{cli} issue view failed ({err})"
+        errors.append(f"{cli} issue view failed ({err})")
+    if errors:
+        return None, frozenset(), "; ".join(errors)
     return None, frozenset(), "neither agent-gh nor gh found on PATH"
 
 
@@ -316,6 +349,103 @@ def _dotted_name(node: ast.AST) -> str:
     return ""
 
 
+def _const_bool(node: ast.AST) -> bool | None:
+    """Return constant truth value for a literal/unary-not constant, or None."""
+    if isinstance(node, ast.Constant):
+        return bool(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        inner = _const_bool(node.operand)
+        return (not inner) if inner is not None else None
+    return None
+
+
+def _is_constant_expr(node: ast.AST) -> bool:
+    """Return True when ``node`` has a statically constant truth value."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_constant_expr(elt) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(
+            (k is not None and _is_constant_expr(k)) and _is_constant_expr(v)
+            for k, v in zip(node.keys, node.values)
+        )
+    if isinstance(node, ast.UnaryOp):
+        return _is_constant_expr(node.operand)
+    if isinstance(node, ast.BinOp):
+        return _is_constant_expr(node.left) and _is_constant_expr(node.right)
+    if isinstance(node, ast.Compare):
+        return _is_constant_expr(node.left) and all(_is_constant_expr(c) for c in node.comparators)
+    if isinstance(node, ast.BoolOp):
+        if all(_is_constant_expr(v) for v in node.values):
+            return True
+        if isinstance(node.op, ast.Or) and any(_const_bool(v) is True for v in node.values):
+            return True
+        return isinstance(node.op, ast.And) and any(_const_bool(v) is False for v in node.values)
+    if isinstance(node, ast.IfExp):
+        return (
+            _is_constant_expr(node.test) and _is_constant_expr(node.body) and _is_constant_expr(node.orelse)
+        )
+    return False
+
+
+def _has_valid_reason(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str) and bool(node.value.strip())
+    if isinstance(node, ast.JoinedStr):
+        if any(isinstance(v, ast.FormattedValue) for v in node.values):
+            return True
+        return any(
+            isinstance(v, ast.Constant) and isinstance(v.value, str) and bool(v.value.strip())
+            for v in node.values
+        )
+    return True
+
+
+def _is_allowed_conditional_skip(node: ast.AST, name: str) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    reason_node: ast.AST | None = None
+    cond_kw: ast.AST | None = None
+    for kw in node.keywords:
+        if kw.arg == "reason":
+            reason_node = kw.value
+        elif kw.arg == "condition":
+            cond_kw = kw.value
+
+    if name in UNITTEST_CONDITIONAL_SKIP_NAMES:
+        cond_node = node.args[0] if node.args else cond_kw
+        if reason_node is None and len(node.args) >= 2:
+            reason_node = node.args[1]
+        if cond_node is None or reason_node is None:
+            return False
+        return not _is_constant_expr(cond_node) and _has_valid_reason(reason_node)
+
+    if not node.args or reason_node is None:
+        return False
+    if any(_is_constant_expr(arg) for arg in node.args):
+        return False
+    return _has_valid_reason(reason_node)
+
+
+def _is_blocked_skip_node(node: ast.AST, name: str) -> bool:
+    if name not in CONDITIONAL_SKIP_NAMES:
+        return True
+    return not _is_allowed_conditional_skip(node, name)
+
+
+def _is_allowed_skip_line(line: str) -> bool:
+    stripped = line[1:].lstrip()
+    if not stripped.startswith("@"):
+        return False
+    try:
+        expr = ast.parse(stripped[1:], mode="eval").body
+    except SyntaxError:
+        return False
+    name = _dotted_name(expr)
+    return name in CONDITIONAL_SKIP_NAMES and _is_allowed_conditional_skip(expr, name)
+
+
 def _collect_py_stats(src: str) -> tuple[Counter[str], Counter[str]]:
     """Return (test_function_counts, skip_marker_counts) for Python source."""
     tree = ast.parse(src)
@@ -328,21 +458,21 @@ def _collect_py_stats(src: str) -> tuple[Counter[str], Counter[str]]:
                 tests[node.name] += 1
             for dec in node.decorator_list:
                 dname = _dotted_name(dec)
-                if dname in SKIP_DECORATOR_NAMES:
+                if dname in SKIP_DECORATOR_NAMES and _is_blocked_skip_node(dec, dname):
                     skips[dname] += 1
         elif isinstance(node, ast.ClassDef):
             for dec in node.decorator_list:
                 dname = _dotted_name(dec)
-                if dname in SKIP_DECORATOR_NAMES:
+                if dname in SKIP_DECORATOR_NAMES and _is_blocked_skip_node(dec, dname):
                     skips[dname] += 1
         elif isinstance(node, ast.Call):
             cname = _dotted_name(node.func)
-            if cname in SKIP_CALL_NAMES:
+            if cname in SKIP_CALL_NAMES and _is_blocked_skip_node(node, cname):
                 skips[cname] += 1
         elif isinstance(node, ast.Assign):
             if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets):
                 vname = _dotted_name(node.value)
-                if vname in SKIP_DECORATOR_NAMES:
+                if vname in SKIP_DECORATOR_NAMES and _is_blocked_skip_node(node.value, vname):
                     skips[vname] += 1
     return tests, skips
 
@@ -366,7 +496,7 @@ def _fallback_diff_test_scan(diff_text: str, path: str) -> list[str]:
     deleted: Counter[str] = Counter()
     added: Counter[str] = Counter()
     for line in diff_text.splitlines():
-        if SKIP_LINE_RE.match(line):
+        if SKIP_LINE_RE.match(line) and not _is_allowed_skip_line(line):
             problems.append(_skip_blocker_msg(path))
         m_del = DELETED_TEST_RE.match(line)
         if m_del:
@@ -410,7 +540,7 @@ def _extract_file_diff(unified_diff: str, path: str) -> str:
 
 
 def _find_test_regressions(project: Path, base_ref: str, branch: str, changed: Sequence[str]) -> list[str]:
-    py_files = [p for p in changed if p.endswith(".py")]
+    py_files = [p for p in changed if p.endswith(".py") and _is_test_path(p)]
     if not py_files:
         return []
 
@@ -453,7 +583,7 @@ def _find_test_regressions_ws(
     changed: Sequence[str],
     unified_diff: str,
 ) -> list[str]:
-    py_files = [p for p in changed if p.endswith(".py")]
+    py_files = [p for p in changed if p.endswith(".py") and _is_test_path(p)]
     if not py_files:
         return []
 
@@ -507,6 +637,8 @@ def _workspace_diff_problems(ws_diff: dict[str, object]) -> list[str]:
                 old_m = item.get("old_mode", "")
                 new_m = item.get("new_mode", "")
                 path = item.get("path", "")
+                if isinstance(old_m, str) and isinstance(new_m, str) and {old_m, new_m} == EXEC_FILE_MODES:
+                    continue
                 problems.append(f"symlink, submodule or mode change: mode change {old_m} => {new_m} {path}")
     return problems
 

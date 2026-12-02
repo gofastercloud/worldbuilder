@@ -306,6 +306,7 @@ def _run(
     *,
     timeout: int = 60,
     input_text: str | None = None,
+    full_error: bool = False,
 ) -> str:
     kwargs: dict[str, Any] = {
         "cwd": cwd,
@@ -318,8 +319,12 @@ def _run(
         kwargs["input"] = input_text
     proc = subprocess.run(list(cmd), **kwargs)
     if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "command failed").strip().splitlines()
-        msg = detail[-1] if detail else "command failed"
+        raw_err = (proc.stderr or proc.stdout or "command failed").strip()
+        if full_error:
+            msg = raw_err or "command failed"
+        else:
+            detail = raw_err.splitlines()
+            msg = detail[-1] if detail else "command failed"
         raise RuntimeError(f"{Path(cmd[0]).name} {' '.join(cmd[1:3])}: {msg}")
     return proc.stdout
 
@@ -1059,6 +1064,11 @@ def _slugify_branch(text: str, max_len: int = 40) -> str:
     return slug or "change"
 
 
+_EXEC_MODE_CHANGE_PROBLEM_RE = re.compile(
+    r"^symlink, submodule or mode change: mode change (?:100644 => 100755|100755 => 100644) .+"
+)
+
+
 def _workspace_diff_problems(ws_diff: dict[str, Any]) -> list[str]:
     problems: list[str] = []
     for path in ws_diff.get("changed_files") or []:
@@ -1070,6 +1080,8 @@ def _workspace_diff_problems(ws_diff: dict[str, Any]) -> list[str]:
         old_m = item.get("old_mode", "")
         new_m = item.get("new_mode", "")
         path = item.get("path", "")
+        if {old_m, new_m} == {"100644", "100755"}:
+            continue
         problems.append(f"symlink, submodule or mode change: mode change {old_m} => {new_m} {path}")
     return problems
 
@@ -1091,11 +1103,48 @@ def _can_use_graphql_commit(
         return False
     if not slug:
         return False
-    if ws_diff.get("binary_paths"):
+    if ws_diff.get("mode_changes") or ws_diff.get("symlinks"):
         return False
     if len(ws_diff.get("changed_files") or []) > GRAPHQL_MAX_FILES:
         return False
     return _ws_payload_bytes(ws_dir, ws_diff) <= GRAPHQL_MAX_PAYLOAD_BYTES
+
+
+def _ensure_graphql_branch_head(
+    gh_bin: str,
+    project: Path,
+    slug: str,
+    branch: str,
+    base_commit: str,
+) -> str:
+    try:
+        _run(
+            [
+                gh_bin,
+                "api",
+                "--method",
+                "POST",
+                f"repos/{slug}/git/refs",
+                "-f",
+                f"ref=refs/heads/{branch}",
+                "-f",
+                f"sha={base_commit}",
+            ],
+            cwd=project,
+            full_error=True,
+        )
+        return base_commit
+    except RuntimeError as exc:
+        if "already exists" not in str(exc).lower():
+            raise
+        raw = _run([gh_bin, "api", f"repos/{slug}/git/ref/heads/{branch}"], cwd=project)
+        try:
+            data = json.loads(raw or "{}")
+        except ValueError as json_exc:
+            raise RuntimeError(f"invalid Git ref response: {json_exc}") from json_exc
+        obj = data.get("object") if isinstance(data, dict) else None
+        remote_head = str(obj.get("sha") or "").strip() if isinstance(obj, dict) else ""
+        return remote_head or base_commit
 
 
 def _commit_ws_graphql(
@@ -1108,20 +1157,7 @@ def _commit_ws_graphql(
     ws_dir: Path,
     ws_diff: dict[str, Any],
 ) -> str:
-    _run(
-        [
-            gh_bin,
-            "api",
-            "--method",
-            "POST",
-            f"repos/{slug}/git/refs",
-            "-f",
-            f"ref=refs/heads/{branch}",
-            "-f",
-            f"sha={base_commit}",
-        ],
-        cwd=project,
-    )
+    expected_head = _ensure_graphql_branch_head(gh_bin, project, slug, branch, base_commit)
 
     add_paths = sorted(set(ws_diff.get("additions") or []) | set(ws_diff.get("modifications") or []))
     del_paths = sorted(set(ws_diff.get("deletions") or []))
@@ -1147,7 +1183,7 @@ def _commit_ws_graphql(
                 },
                 "message": {"headline": headline},
                 "fileChanges": file_changes,
-                "expectedHeadOid": base_commit,
+                "expectedHeadOid": expected_head,
             }
         },
     }
@@ -1194,6 +1230,74 @@ def _agent_sign_key() -> Path | None:
     pub_path = Path(f"{key_path}.pub")
     if key_path.is_file() and pub_path.is_file():
         return key_path
+    return None
+
+
+def _git_fallback_diff_problems(tmp_repo: Path, base_commit: str, branch: str) -> list[str]:
+    return [
+        p
+        for p in guards.diff_problems(tmp_repo, base_commit, branch)
+        if not _EXEC_MODE_CHANGE_PROBLEM_RE.match(p)
+    ]
+
+
+def _is_remote_branch_conflict(exc: RuntimeError) -> bool:
+    msg = str(exc).lower()
+    return any(
+        marker in msg
+        for marker in (
+            "non-fast-forward",
+            "fetch first",
+            "rejected",
+            "failed to push some refs",
+            "already exists",
+        )
+    )
+
+
+def _find_open_pr_for_branch(
+    gh_bin: str,
+    project: Path,
+    branch: str,
+    err_text: str = "",
+) -> tuple[str, str] | None:
+    raw = _run(
+        [
+            gh_bin,
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "open",
+            "--json",
+            "number,url,headRefName",
+            "--limit",
+            "5",
+        ],
+        cwd=project,
+    )
+    try:
+        rows = json.loads(raw or "[]")
+    except ValueError:
+        rows = []
+    if isinstance(rows, list):
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            head_ref = str(row.get("headRefName") or "").strip()
+            if head_ref and head_ref != branch:
+                continue
+            url = str(row.get("url") or "").strip()
+            num = row.get("number")
+            if url:
+                return url, str(num) if num else _extract_pr_ref(url, branch)
+            if num:
+                return f"#{num}", str(num)
+    match = re.search(r"https?://\S+/pull/\d+", err_text)
+    if match:
+        url = match.group(0)
+        return url, _extract_pr_ref(url, branch)
     return None
 
 
@@ -1257,10 +1361,33 @@ def _commit_ws_git_fallback(
                 headline,
             ]
         _run(commit_cmd, cwd=tmp_repo)
-        problems = guards.diff_problems(tmp_repo, base_commit, branch)
+        problems = _git_fallback_diff_problems(tmp_repo, base_commit, branch)
         if problems:
             raise RuntimeError("refusing to ship: " + "; ".join(problems))
-        _run([git_bin, "push", "-u", "origin", branch], cwd=tmp_repo)
+        try:
+            _run([git_bin, "push", "-u", "origin", branch], cwd=tmp_repo, full_error=True)
+        except RuntimeError as exc:
+            if not _is_remote_branch_conflict(exc):
+                raise
+            _run([git_bin, "fetch", "origin", branch], cwd=tmp_repo)
+            diff_proc = subprocess.run(
+                ["git", "diff", "--quiet", "FETCH_HEAD", "HEAD"],
+                cwd=tmp_repo,
+                capture_output=True,
+                timeout=30,
+                check=False,
+            )
+            if diff_proc.returncode == 0:
+                return
+            if diff_proc.returncode != 1:
+                detail = (diff_proc.stderr or b"git diff failed").decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"git diff FETCH_HEAD: {detail}") from exc
+            _run(["git", "reset", "--soft", "FETCH_HEAD"], cwd=tmp_repo)
+            _run(commit_cmd, cwd=tmp_repo)
+            problems = _git_fallback_diff_problems(tmp_repo, base_commit, branch)
+            if problems:
+                raise RuntimeError("refusing to ship: " + "; ".join(problems)) from exc
+            _run([git_bin, "push", "-u", "origin", branch], cwd=tmp_repo)
 
 
 def cmd_ship(args: argparse.Namespace) -> int:
@@ -1357,12 +1484,21 @@ def cmd_ship(args: argparse.Namespace) -> int:
         if policy == "human-review":
             pr_cmd.extend(["--label", "needs-human-review"])
         pr_cmd.extend(["--title", title, "--body-file", tmp_name])
-        pr_url = _run(pr_cmd, cwd=project).strip()
+        try:
+            pr_url = _run(pr_cmd, cwd=project, full_error=True).strip()
+        except RuntimeError as exc:
+            if "already exists" not in str(exc).lower():
+                raise
+            existing_pr = _find_open_pr_for_branch(gh_bin, project, branch, str(exc))
+            if existing_pr is None:
+                raise
+            pr_url, pr_ref = existing_pr
+        else:
+            pr_ref = _extract_pr_ref(pr_url, branch)
     finally:
         with suppress(OSError):
             os.unlink(tmp_name)
 
-    pr_ref = _extract_pr_ref(pr_url, branch)
     harness = getattr(args, "harness", None)
     turns = getattr(args, "turns", None)
     _ensure_repo_policy(project, policy=policy)
@@ -1382,6 +1518,8 @@ def cmd_ship(args: argparse.Namespace) -> int:
                 )
             ):
                 _run([gh_bin, "pr", "merge", "--squash", "--delete-branch", pr_ref], cwd=project)
+                auto_merge_fallback = True
+            elif "already merged" in err_lower:
                 auto_merge_fallback = True
             else:
                 raise

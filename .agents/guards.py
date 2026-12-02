@@ -97,6 +97,9 @@ GH_MAIN_DENY = re.compile(
     r"|\b(?:agent-)?gh\b[^;&|\n]*\b(?:api|gist|secret|variable|release|auth"
     r"|repo\s+(?:delete|edit|rename|archive|set-default))\b"
 )
+_GH_VAL_FLAGS = frozenset({"-R", "--repo"})
+_GH_MAIN_DENIED_SUBCMDS = frozenset({"api", "gist", "secret", "variable", "release", "auth"})
+_GH_MAIN_DENIED_REPO_SUBCMDS = frozenset({"delete", "edit", "rename", "archive", "set-default"})
 PUSH_BAD_FLAGS = {
     "--force",
     "--force-with-lease",
@@ -390,14 +393,13 @@ def _shell_segments(cmd: str) -> list[str]:
 def _splice_env_split_string(
     tokens: list[str], idx: int, raw_arg: str, depth: int
 ) -> tuple[list[str], int, str | None]:
-    """Splice ``env -S/--split-string`` args into ``tokens``, or return a fallback mutation."""
+    """Splice ``env -S/--split-string`` args into ``tokens``, or return unparseable text."""
     if depth >= 5:
         return tokens, depth, None
     try:
         extra = shlex.split(raw_arg)
     except ValueError:
-        m = _GIT_MUTATION_FALLBACK.search(raw_arg)
-        return tokens, depth, m.group(0).split()[-1] if m else None
+        return tokens, depth, raw_arg
     return [*tokens[:idx], *extra, *tokens[idx:]], depth + 1, None
 
 
@@ -446,58 +448,185 @@ def _advance_wrapper_flags(
                 if wrapper == "env" and arg_ch == "S":
                     split_arg = fval
         if split_arg is not None:
-            tokens, depth, mut = _splice_env_split_string(tokens, idx, split_arg, depth)
-            if mut:
-                return tokens, idx, depth, mut
+            tokens, depth, unparsed = _splice_env_split_string(tokens, idx, split_arg, depth)
+            if unparsed is not None:
+                return tokens, idx, depth, unparsed
     return tokens, idx, depth, None
+
+
+def _unwrap_segment(seg: str) -> tuple[list[str], int] | str:
+    """Parse ``seg`` with ``shlex.split`` and skip leading wrappers and env assignments."""
+    try:
+        tokens = shlex.split(seg)
+    except ValueError:
+        return seg
+    idx = 0
+    depth = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in {"{", "!"}:
+            idx += 1
+            continue
+        if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
+            idx += 1
+            continue
+        wrapper = Path(tok).name
+        if wrapper in _CMD_WRAPPERS:
+            tokens, idx, depth, unparsed = _advance_wrapper_flags(tokens, idx + 1, wrapper, depth)
+            if unparsed is not None:
+                return unparsed
+            continue
+        break
+    return tokens, idx
+
+
+def _git_subcommand(tokens: list[str], cmd_idx: int) -> tuple[str | None, int]:
+    """Return ``(subcommand, index)`` for a git/agent-git invocation at ``cmd_idx``."""
+    skip_next = False
+    for idx in range(cmd_idx + 1, len(tokens)):
+        tok = tokens[idx]
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            break
+        if tok in _GIT_VAL_FLAGS:
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        return tok, idx
+    return None, len(tokens)
+
+
+def _is_git_push_segment(parsed: tuple[list[str], int] | str) -> bool:
+    """Return True if a parsed segment invokes ``git push`` or ``agent-git push``."""
+    if isinstance(parsed, str):
+        return bool(GIT_PUSH.search(parsed))
+    tokens, idx = parsed
+    if idx >= len(tokens) or Path(tokens[idx]).name not in {"git", "agent-git"}:
+        return False
+    subcmd, _ = _git_subcommand(tokens, idx)
+    return subcmd == "push"
+
+
+def _has_git_push(cmd: str) -> bool:
+    """Return True if any shell segment in ``cmd`` invokes ``git push`` or ``agent-git push``."""
+    return any(_is_git_push_segment(_unwrap_segment(seg)) for seg in _shell_segments(cmd))
+
+
+def _gh_subcommands(tokens: list[str], cmd_idx: int) -> tuple[str | None, str | None]:
+    """Return the first two ``gh``/``agent-gh`` subcommand tokens after ``cmd_idx``."""
+    subs: list[str] = []
+    skip_next = False
+    for tok in tokens[cmd_idx + 1 :]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            break
+        if tok in _GH_VAL_FLAGS:
+            skip_next = True
+            continue
+        if tok.startswith("-"):
+            continue
+        subs.append(tok)
+        if len(subs) == 2:
+            break
+    return (subs[0] if subs else None, subs[1] if len(subs) > 1 else None)
+
+
+def _gh_flag_tokens(tokens: list[str], cmd_idx: int) -> list[str]:
+    """Return tokens after ``cmd_idx`` up to ``--``, skipping ``-R``/``--repo`` flag values."""
+    flags: list[str] = []
+    skip_next = False
+    for tok in tokens[cmd_idx + 1 :]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok == "--":
+            break
+        if tok in _GH_VAL_FLAGS:
+            skip_next = True
+            continue
+        flags.append(tok)
+    return flags
+
+
+def _gh_main_denial(parsed: tuple[list[str], int] | str) -> str | None:
+    """Return a denial reason if a parsed segment invokes a forbidden ``gh``/``agent-gh`` command."""
+    if isinstance(parsed, str):
+        m = GH_MAIN_DENY.search(parsed)
+        return f"`{m.group(0)}` is the maintainer's job" if m else None
+    tokens, idx = parsed
+    if idx >= len(tokens):
+        return None
+    cmd_name = Path(tokens[idx]).name
+    if cmd_name not in {"gh", "agent-gh"}:
+        return None
+    sub1, sub2 = _gh_subcommands(tokens, idx)
+    if cmd_name == "gh" and (sub1, sub2) == ("pr", "merge"):
+        return "`gh pr merge` is the maintainer's job"
+    if sub1 in _GH_MAIN_DENIED_SUBCMDS:
+        return f"`{cmd_name} {sub1}` is the maintainer's job"
+    if sub1 == "repo" and sub2 in _GH_MAIN_DENIED_REPO_SUBCMDS:
+        return f"`{cmd_name} repo {sub2}` is the maintainer's job"
+    return None
+
+
+def _is_issue_edit_content_flag(tok: str) -> bool:
+    if tok.split("=", 1)[0] in ISSUE_EDIT_CONTENT_FLAGS:
+        return True
+    return tok.startswith(("-b", "-F", "-t")) and not tok.startswith("--")
+
+
+def _check_agent_gh_flags(subcmd: tuple[str | None, str | None], flags: list[str]) -> str | None:
+    if subcmd == ("pr", "merge"):
+        if any(t.split("=", 1)[0] == "--admin" for t in flags):
+            return "`--admin` bypasses branch rules; never use it"
+        has_auto = any(t in {"--auto", "--auto=true"} for t in flags)
+        has_squash = any(t in {"--squash", "--squash=true"} for t in flags)
+        if not has_auto or not has_squash:
+            return (
+                "merge with `agent-gh pr merge --squash --auto --delete-branch <pr>` so GitHub waits for CI"
+            )
+    if subcmd == ("issue", "edit") and any(_is_issue_edit_content_flag(t) for t in flags):
+        return "edit issue labels only; add links or notes with `agent-gh issue comment`"
+    return None
+
+
+def _agent_gh_segment_denial(parsed: tuple[list[str], int] | str) -> str | None:
+    """Validate ``agent-gh pr merge`` and ``agent-gh issue edit`` flags on one parsed segment."""
+    if isinstance(parsed, str):
+        toks = parsed.split()
+        if AGENT_GH_MERGE.search(parsed):
+            reason = _check_agent_gh_flags(("pr", "merge"), toks)
+            if reason:
+                return reason
+        if AGENT_GH_ISSUE_EDIT.search(parsed):
+            return _check_agent_gh_flags(("issue", "edit"), toks)
+        return None
+    tokens, idx = parsed
+    if idx >= len(tokens) or Path(tokens[idx]).name != "agent-gh":
+        return None
+    return _check_agent_gh_flags(_gh_subcommands(tokens, idx), _gh_flag_tokens(tokens, idx))
 
 
 def _git_mutation_subcommand(cmd: str) -> str | None:
     """Return the mutating git/agent-git subcommand in ``cmd``, or None if read-only / non-git."""
     for seg in _shell_segments(cmd):
-        try:
-            tokens = shlex.split(seg)
-        except ValueError:
-            m = _GIT_MUTATION_FALLBACK.search(seg)
+        parsed = _unwrap_segment(seg)
+        if isinstance(parsed, str):
+            m = _GIT_MUTATION_FALLBACK.search(parsed)
             if m:
                 return m.group(0).split()[-1]
             continue
-        if not tokens:
-            continue
-        idx = 0
-        depth = 0
-        while idx < len(tokens):
-            tok = tokens[idx]
-            if tok in {"{", "!"}:
-                idx += 1
-                continue
-            if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
-                idx += 1
-                continue
-            wrapper = Path(tok).name
-            if wrapper in _CMD_WRAPPERS:
-                tokens, idx, depth, mut = _advance_wrapper_flags(tokens, idx + 1, wrapper, depth)
-                if mut:
-                    return mut
-                continue
-            break
+        tokens, idx = parsed
         if idx >= len(tokens) or Path(tokens[idx]).name not in {"git", "agent-git"}:
             continue
-        skip_next = False
-        for tok in tokens[idx + 1 :]:
-            if skip_next:
-                skip_next = False
-                continue
-            if tok == "--":
-                break
-            if tok in _GIT_VAL_FLAGS:
-                skip_next = True
-                continue
-            if tok.startswith("-"):
-                continue
-            if tok in GIT_SUBAGENT_MUTATIONS:
-                return tok
-            break
+        subcmd, _ = _git_subcommand(tokens, idx)
+        if subcmd in GIT_SUBAGENT_MUTATIONS:
+            return subcmd
     return None
 
 
@@ -528,7 +657,7 @@ def subagent_tool_denial(
     cmd = str(tool_input.get("command") or "")
     if CRED_IN_CMD.search(cmd):
         return "subagents may not read credentials or the environment"
-    if GIT_PUSH.search(cmd):
+    if _has_git_push(cmd):
         return "subagents never push; the orchestrator does after review (reword a message saying push)"
     git_mut = _git_mutation_subcommand(cmd)
     if git_mut:
@@ -592,14 +721,16 @@ def diff_problems(project: Path, base: str, branch: str) -> list[str]:
 
 def push_denial(segment: str, project: Path) -> str | None:
     """Main session: push only an explicit ticket branch whose diff stays out of protected paths."""
-    try:
-        toks = shlex.split(segment)
-    except ValueError:
+    parsed = _unwrap_segment(segment)
+    if isinstance(parsed, str):
         return "can't parse this git push; use `git push -u origin <ticket-branch>`"
-    if "push" not in toks:
+    toks, cmd_idx = parsed
+    if cmd_idx >= len(toks) or Path(toks[cmd_idx]).name not in {"git", "agent-git"}:
         return "write the push plainly: `git push -u origin <ticket-branch>`"
-    push_idx = toks.index("push")
-    for a in toks[:push_idx]:
+    subcmd, push_idx = _git_subcommand(toks, cmd_idx)
+    if subcmd != "push":
+        return "write the push plainly: `git push -u origin <ticket-branch>`"
+    for a in toks[cmd_idx + 1 : push_idx]:
         if (a.startswith("-c") and not a.startswith("--")) or a.split("=")[0] == "--config-env":
             return f"`{a}` is not allowed before `git push`"
     args = toks[push_idx + 1 :]
@@ -638,21 +769,10 @@ def push_denial(segment: str, project: Path) -> str | None:
 def agent_gh_denial(segment: str) -> str | None:
     """Merges only hand off to GitHub auto-merge (required checks gate them), never bypass
     rules, and the orchestrator never rewrites an issue's text, which later runs trust."""
-    try:
-        toks = shlex.split(segment)
-    except ValueError:
-        toks = segment.split()
-    if AGENT_GH_MERGE.search(segment):
-        if any(t.split("=")[0] == "--admin" for t in toks):
-            return "`--admin` bypasses branch rules; never use it"
-        if "--auto" not in toks or "--squash" not in toks:
-            return (
-                "merge with `agent-gh pr merge --squash --auto --delete-branch <pr>` so GitHub waits for CI"
-            )
-    if AGENT_GH_ISSUE_EDIT.search(segment):
-        for t in toks:
-            if t.split("=")[0] in ISSUE_EDIT_CONTENT_FLAGS:
-                return "edit issue labels only; add links or notes with `agent-gh issue comment`"
+    for seg in _shell_segments(segment):
+        reason = _agent_gh_segment_denial(_unwrap_segment(seg))
+        if reason:
+            return reason
     return None
 
 
@@ -661,16 +781,18 @@ def main_tool_denial(tool: str, tool_input: dict[str, object], project: Path) ->
     if tool != "Bash":
         return None
     cmd = str(tool_input.get("command") or "")
-    m = GH_MAIN_DENY.search(cmd)
-    if m:
-        return f"`{m.group(0)}` is the maintainer's job"
-    for segment in SEGMENT_SPLIT.split(cmd):
-        reason = agent_gh_denial(segment)
+    parsed_segments = [(seg, _unwrap_segment(seg)) for seg in _shell_segments(cmd)]
+    for _seg, parsed in parsed_segments:
+        reason = _gh_main_denial(parsed)
         if reason:
             return reason
-    for segment in SEGMENT_SPLIT.split(cmd):
-        if GIT_PUSH.search(segment):
-            reason = push_denial(segment, project)
+    for _seg, parsed in parsed_segments:
+        reason = _agent_gh_segment_denial(parsed)
+        if reason:
+            return reason
+    for seg, parsed in parsed_segments:
+        if _is_git_push_segment(parsed):
+            reason = push_denial(seg, project)
             if reason:
                 return reason
     return None
