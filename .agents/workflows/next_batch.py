@@ -559,11 +559,8 @@ async def _run_ticket_worker(ticket: dict[str, Any], ship_lock: asyncio.Lock) ->
     )
 
     if not outcome.get("passed"):
-        await asyncio.to_thread(_mark_needs_human, num)
         reason = str(outcome.get("reason") or "reviewer FAIL")
-        needs_human.append({"ticket": num, "reason": reason})
-        if halting_reason is None:
-            halting_reason = "needs-human"
+        await _record_needs_human(num, reason)
         return {"num": num, "passed": False, "reason": reason}
 
     review_reason = str(outcome.get("reason") or "PASS")
@@ -641,13 +638,38 @@ seen_tickets: set[int] = set()
 active_tasks: dict[asyncio.Task[dict[str, Any]], dict[str, Any]] = {}
 ship_lock = asyncio.Lock()
 
+async def _record_needs_human(ticket_num: int, reason: str) -> None:
+    global halting_reason
+    await asyncio.to_thread(_mark_needs_human, ticket_num)
+    needs_human.append({"ticket": ticket_num, "reason": reason})
+    if halting_reason is None:
+        halting_reason = "needs-human"
+
+
+async def _sync_repo() -> None:
+    async with ship_lock:
+        sync_state = await asyncio.to_thread(
+            _run_json, [sys.executable, "-I", ops_py, "sync", "--project", str(PROJECT), *_harness_flags()]
+        )
+        failed_prs = sync_state.get("failed_prs") or []
+        if not failed_prs:
+            return
+        seen_failed = {
+            item.get("ticket")
+            for item in needs_human
+            if item.get("reason") == "pr-checks-failed" and item.get("ticket") is not None
+        }
+        for pr in failed_prs:
+            ticket = pr.get("ticket")
+            if ticket is not None and ticket in seen_failed:
+                continue
+            needs_human.append({"ticket": ticket, "reason": "pr-checks-failed"})
+            if ticket is not None:
+                seen_failed.add(ticket)
+
+
 _enter_phase("Sync & Pick")
-sync_state = await asyncio.to_thread(
-    _run_json, [sys.executable, "-I", ops_py, "sync", "--project", str(PROJECT), *_harness_flags()]
-)
-failed_prs = sync_state.get("failed_prs") or []
-if failed_prs:
-    needs_human.extend({"ticket": pr.get("ticket"), "reason": "pr-checks-failed"} for pr in failed_prs)
+await _sync_repo()
 
 
 async def _pick_and_spawn() -> int:
@@ -690,8 +712,14 @@ while active_tasks:
     done, _ = await asyncio.wait(active_tasks.keys(), return_when=asyncio.FIRST_COMPLETED)
     shipped_any = False
     for task in done:
-        active_tasks.pop(task)
-        result = task.result()
+        meta = active_tasks.pop(task)
+        try:
+            result = task.result()
+        except Exception as exc:
+            detail = str(exc).strip()
+            reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+            await _record_needs_human(int(meta["num"]), reason)
+            continue
         if result.get("passed"):
             shipped_any = True
 
@@ -703,6 +731,7 @@ while active_tasks:
         and len(active_tasks) < CONCURRENCY
     ):
         _enter_phase("Sync & Pick")
+        await _sync_repo()
         await _pick_and_spawn()
 
 if halting_reason is not None:

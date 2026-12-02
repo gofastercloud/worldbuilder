@@ -203,46 +203,73 @@ def _clear_obstructing_parents(ws_dir: Path, dst: Path) -> None:
             cur.unlink()
 
 
+def _is_safe_ws_rel(rel: str) -> bool:
+    """Return True when `rel` is a safe relative path inside a workspace."""
+    rel_path = Path(rel)
+    return bool(
+        rel_path.parts
+        and not rel_path.is_absolute()
+        and ".." not in rel_path.parts
+        and rel_path.parts[0] not in EXCLUDED_NAMES
+    )
+
+
 def _overlay_base_commit(project: Path, ws_dir: Path, base_commit: str) -> None:
     """Ensure tracked files in `ws_dir` match `base_commit` without mutating `project`."""
     raw = _git_bytes(
         project,
         ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", base_commit],
     )
-    if not raw:
+    untracked_raw = _git_bytes(
+        project,
+        ["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    if not raw and not untracked_raw:
         return
 
-    tokens = raw.split(b"\x00")
     to_remove: list[str] = []
+    seen_remove: set[str] = set()
     to_restore: list[tuple[str, str, str]] = []
-    idx = 0
-    while idx + 1 < len(tokens):
-        header_bytes = tokens[idx]
-        if not header_bytes:
-            idx += 1
-            continue
-        path_bytes = tokens[idx + 1]
-        idx += 2
-        header = header_bytes.decode("ascii", errors="replace").lstrip(":")
-        parts = header.split(" ")
-        if len(parts) < 5 or not path_bytes:
-            continue
-        src_mode, dst_mode, src_oid = parts[0], parts[1], parts[2]
-        if src_mode == "160000" or dst_mode == "160000":
-            continue
-        rel = path_bytes.decode("utf-8", errors="surrogateescape")
-        rel_path = Path(rel)
-        if (
-            not rel_path.parts
-            or rel_path.is_absolute()
-            or ".." in rel_path.parts
-            or rel_path.parts[0] in EXCLUDED_NAMES
-        ):
-            continue
-        if src_mode == "000000" or set(src_oid) == {"0"}:
-            to_remove.append(rel)
-        else:
-            to_restore.append((rel, src_mode, src_oid))
+    restore_paths: set[str] = set()
+
+    if raw:
+        tokens = raw.split(b"\x00")
+        idx = 0
+        while idx + 1 < len(tokens):
+            header_bytes = tokens[idx]
+            if not header_bytes:
+                idx += 1
+                continue
+            path_bytes = tokens[idx + 1]
+            idx += 2
+            header = header_bytes.decode("ascii", errors="replace").lstrip(":")
+            parts = header.split(" ")
+            if len(parts) < 5 or not path_bytes:
+                continue
+            src_mode, dst_mode, src_oid = parts[0], parts[1], parts[2]
+            if src_mode == "160000" or dst_mode == "160000":
+                continue
+            rel = path_bytes.decode("utf-8", errors="surrogateescape")
+            if not _is_safe_ws_rel(rel):
+                continue
+            if src_mode == "000000" or set(src_oid) == {"0"}:
+                if rel not in seen_remove:
+                    seen_remove.add(rel)
+                    to_remove.append(rel)
+            else:
+                to_restore.append((rel, src_mode, src_oid))
+                restore_paths.add(rel)
+
+    if untracked_raw:
+        for path_bytes in untracked_raw.split(b"\x00"):
+            if not path_bytes:
+                continue
+            rel = path_bytes.decode("utf-8", errors="surrogateescape").rstrip("/")
+            if not rel or not _is_safe_ws_rel(rel):
+                continue
+            if rel not in restore_paths and rel not in seen_remove:
+                seen_remove.add(rel)
+                to_remove.append(rel)
 
     for rel in to_remove:
         dst = ws_dir / rel

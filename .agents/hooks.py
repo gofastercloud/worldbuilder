@@ -317,11 +317,8 @@ def _should_wrap_trim(cmd: str) -> bool:
     return _git_subcommand(tokens) in _TRIM_GIT_SUBCOMMANDS
 
 
-def _trim_script_ref(project: Path) -> str:
-    trim_path = _resolve_module_path("trim.py")
-    with suppress(ValueError):
-        return trim_path.relative_to(project).as_posix()
-    return str(trim_path)
+def _trim_script_ref(_project: Path | None = None) -> str:
+    return str(_resolve_module_path("trim.py").resolve())
 
 
 def _git_push_project(segment: str, project: Path) -> Path:
@@ -1283,18 +1280,41 @@ def _check_model_switch(
     )
 
 
+def _ctx_warn_message(tokens: int, ctx_warn: int, *, subagent: bool) -> str:
+    if subagent:
+        return (
+            f"groundhog-agency: subagent context is {tokens:,} tokens (>= {ctx_warn:,}). "
+            "Wrap up the current step and return a concise summary of progress and "
+            "remaining work to the orchestrator before hitting the context ceiling."
+        )
+    return (
+        f"groundhog-agency: context is {tokens:,} tokens (>= {ctx_warn:,}). "
+        "Wrap up the current step and perform an invisible /handoff before hitting the ceiling: "
+        "rewrite STATUS.md (<=40 lines) and run bare `agency-ops handoff` (fallback "
+        "`python3 -I .agents/ops.py handoff`) to spawn a fresh continuation session automatically "
+        "instead of asking the maintainer to open a new session."
+    )
+
+
 def _handle_ctx_halt(
     tokens: int,
     ctx_halt: int,
     agency: Path | None,
     state_file: str,
     state: dict[str, object],
+    *,
+    subagent: bool = False,
 ) -> dict[str, object] | None:
-    """Handle context ceiling (>= ``ctx_halt``) via invisible auto-handoff or legacy terminate."""
+    """Handle context ceiling (>= ``ctx_halt``) via invisible auto-handoff/wrap-up or legacy terminate."""
     halt_mode = (
         os.environ.get("AGENCY_CTX_HALT_MODE", DEFAULT_CTX_HALT_MODE).strip().lower() or DEFAULT_CTX_HALT_MODE
     )
     if halt_mode == "terminate":
+        if subagent:
+            return _terminate_response(
+                f"groundhog-agency: subagent context ceiling reached ({tokens:,} tokens >= {ctx_halt:,}). "
+                "Stop work and return your current status and remaining work to the orchestrator."
+            )
         return _terminate_response(
             f"groundhog-agency: context ceiling reached ({tokens:,} tokens >= {ctx_halt:,}). "
             "Run /handoff and start a fresh session from STATUS.md."
@@ -1310,24 +1330,38 @@ def _handle_ctx_halt(
     _save_guard_state(agency, state_file, state)
 
     if handoff_turns == 0:
-        return _system_warning_response(
-            [
+        msg = (
+            (
+                f"groundhog-agency: subagent context ceiling reached ({tokens:,} tokens >= {ctx_halt:,}). "
+                "Do NOT start new work; wrap up immediately and return your status, completed changes, "
+                "and any remaining work to the orchestrator."
+            )
+            if subagent
+            else (
                 f"groundhog-agency: context ceiling reached ({tokens:,} tokens >= {ctx_halt:,}). "
                 "Perform an invisible /handoff now: rewrite STATUS.md (<=40 lines), run bare "
                 "`agency-ops handoff` (fallback `python3 -I .agents/ops.py handoff`) to spawn a "
                 "fresh continuation session, and stop cleanly without surfacing an error to the user."
-            ]
+            )
         )
+        return _system_warning_response([msg])
     if 1 <= handoff_turns < grace_turns:
         return None
-    return _system_warning_response(
-        [
+    overdue_msg = (
+        (
+            f"groundhog-agency: subagent context ceiling ({tokens:,} tokens >= {ctx_halt:,}) "
+            f"wrap-up grace window exceeded (turn {handoff_turns}/{grace_turns}). Do NOT start new work; "
+            "ONLY return your final status and remaining work to the orchestrator immediately."
+        )
+        if subagent
+        else (
             f"groundhog-agency: context ceiling ({tokens:,} tokens >= {ctx_halt:,}) handoff "
             f"grace window exceeded (turn {handoff_turns}/{grace_turns}). Do NOT start new work; "
             "ONLY finish STATUS.md (<=40 lines), run bare `agency-ops handoff` (fallback "
             "`python3 -I .agents/ops.py handoff`), and stop cleanly."
-        ]
+        )
     )
+    return _system_warning_response([overdue_msg])
 
 
 def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[str, object] | None:
@@ -1346,8 +1380,8 @@ def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[
     step_key = _step_marker_key(latest)
     subagent = is_subagent(data)
 
-    if not subagent and tokens >= ctx_halt:
-        return _handle_ctx_halt(tokens, ctx_halt, agency, state_file, state)
+    if tokens >= ctx_halt:
+        return _handle_ctx_halt(tokens, ctx_halt, agency, state_file, state, subagent=subagent)
 
     warnings: list[str] = []
     if not subagent:
@@ -1363,16 +1397,10 @@ def _evaluate_transcript_guards(data: dict[str, object], project: Path) -> dict[
     if switch_warn:
         warnings.append(switch_warn)
 
-    if not subagent and tokens >= ctx_warn and not bool(state.get("ctx_warned")):
+    if tokens >= ctx_warn and not bool(state.get("ctx_warned")):
         state["ctx_warned"] = True
         if agency is None or _save_guard_state(agency, state_file, state):
-            warnings.append(
-                f"groundhog-agency: context is {tokens:,} tokens (>= {ctx_warn:,}). "
-                "Wrap up the current step and perform an invisible /handoff before hitting the ceiling: "
-                "rewrite STATUS.md (<=40 lines) and run bare `agency-ops handoff` (fallback "
-                "`python3 -I .agents/ops.py handoff`) to spawn a fresh continuation session automatically "
-                "instead of asking the maintainer to open a new session."
-            )
+            warnings.append(_ctx_warn_message(tokens, ctx_warn, subagent=subagent))
 
     return _system_warning_response(warnings) if warnings else None
 
