@@ -5,10 +5,10 @@ Replaces repetitive orchestrator tool turns with single-shot subcommands:
   sync   Pull default branch, flag failed agent-authored PRs, list in-progress work
   pick   Filter CODEOWNERS-authored ready tickets, resolve blockers, order, check disjoint files
   claim  Swap `ready-for-agent` for `in-progress` via `agent-gh` (with `gh` fallback)
-  ship   Validate diff via `gtq.diff_problems`, check repo policy, push, open PR, queue merge/labels
+  ship   Validate diff via `guards.diff_problems`, check repo policy, push, open PR, queue merge/labels
   watch  Check open agent-authored or specific PRs without `git pull` and label failed tickets
   digest Combine `gtq.py` verdict metrics with open issue counts and open agent-authored PR summary
-  handoff Spawn a fresh Antigravity continuation session after updating `STATUS.md`
+  handoff Spawn a fresh continuation session after updating `STATUS.md`
   ws     Create, diff, inspect, and safely clean CoW per-ticket workspaces under `.ws/t-<N>`
   board  Render local multi-project Kanban board via CLI (`--cli`) or loopback web UI (`--serve`)
 
@@ -76,6 +76,16 @@ _CREATE_COMMIT_MUTATION = (
 )
 
 
+def _load_guards() -> ModuleType:
+    name = "guards_for_ops"
+    spec = importlib.util.spec_from_file_location(name, HERE / "guards.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _load_gtq() -> ModuleType:
     name = "gtq_for_ops"
     spec = importlib.util.spec_from_file_location(name, HERE / "gtq.py")
@@ -86,10 +96,12 @@ def _load_gtq() -> ModuleType:
     return mod
 
 
+guards = _load_guards()
 gtq = _load_gtq()
 _workspace_mod: ModuleType | None = None
 _board_mod: ModuleType | None = None
 _board_ui_mod: ModuleType | None = None
+_runtime_env_mod: ModuleType | None = None
 
 
 def _load_workspace() -> ModuleType:
@@ -137,6 +149,27 @@ def _load_board_ui() -> ModuleType:
         spec.loader.exec_module(mod)
         _board_ui_mod = mod
     return _board_ui_mod
+
+
+def _load_runtime_env() -> ModuleType:
+    global _runtime_env_mod
+    if _runtime_env_mod is not None:
+        return _runtime_env_mod
+    for candidate in (HERE / "env.py", HERE.parent / "runtime" / "env.py"):
+        if candidate.is_file():
+            name = "env_for_ops"
+            existing = sys.modules.get(name)
+            if existing is not None:
+                _runtime_env_mod = existing
+                return existing
+            spec = importlib.util.spec_from_file_location(name, candidate)
+            assert spec and spec.loader
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+            _runtime_env_mod = mod
+            return mod
+    raise FileNotFoundError("harness/runtime/env.py not found")
 
 
 def _emit_board_event(project: Path, *, repo_slug: str | None = None, **kwargs: Any) -> None:
@@ -591,7 +624,7 @@ def _sync_one(
     git_bin = _resolve_bin("agent-git", "git")
     gh_bin = _resolve_bin("agent-gh", "gh")
 
-    default = gtq.default_branch(project)
+    default = guards.default_branch(project)
     _run([git_bin, "pull", "--ff-only", "--prune"], cwd=project)
 
     prs_raw = _run(
@@ -604,7 +637,7 @@ def _sync_one(
             "--state",
             "open",
             "--json",
-            "number,title,headRefName,body,statusCheckRollup,isDraft",
+            "number,title,headRefName,body,statusCheckRollup,isDraft,url",
             "--limit",
             "20",
         ],
@@ -613,11 +646,14 @@ def _sync_one(
     open_prs = json.loads(prs_raw or "[]")
     failed_prs: list[dict[str, Any]] = []
     flagged_tickets: set[int] = set()
+    open_pr_tickets: set[int] = set()
     if isinstance(open_prs, list):
         for pr in open_prs:
             if not isinstance(pr, dict):
                 continue
             ticket = _extract_ticket_from_pr(pr)
+            if ticket is not None:
+                open_pr_tickets.add(ticket)
             if _pr_has_failed_checks(pr):
                 if ticket is not None and ticket not in flagged_tickets:
                     flagged_tickets.add(ticket)
@@ -666,20 +702,68 @@ def _sync_one(
         cwd=project,
     )
     in_progress = json.loads(in_progress_raw or "[]")
+    in_progress_tickets: set[int] = set()
     if isinstance(in_progress, list):
         for issue in in_progress:
             if not isinstance(issue, dict):
                 continue
             raw_num = issue.get("number")
-            if isinstance(raw_num, int) and raw_num not in flagged_tickets:
-                _emit_board_event(
-                    project,
-                    repo_slug=repo_slug,
-                    ticket=raw_num,
-                    event="claimed",
-                    title=str(issue.get("title") or ""),
-                    harness=harness,
-                )
+            if isinstance(raw_num, int):
+                in_progress_tickets.add(raw_num)
+                if raw_num not in flagged_tickets:
+                    _emit_board_event(
+                        project,
+                        repo_slug=repo_slug,
+                        ticket=raw_num,
+                        event="claimed",
+                        title=str(issue.get("title") or ""),
+                        harness=harness,
+                    )
+
+    reconciled_merged: set[int] = set()
+    board = _load_board()
+    if board is not None:
+        resolved_slug = (repo_slug or "").strip() or board.detect_repo_slug(project)
+        pending_tickets = (
+            board.list_active_tickets(resolved_slug) - open_pr_tickets - in_progress_tickets - flagged_tickets
+        )
+        if pending_tickets:
+            merged_cmd = [
+                gh_bin,
+                "pr",
+                "list",
+                "--label",
+                "agent-authored",
+                "--state",
+                "merged",
+                "--json",
+                "number,title,headRefName,body,url,mergedAt",
+                "--limit",
+                "30",
+            ]
+            if "/" in resolved_slug:
+                merged_cmd += ["--repo", resolved_slug]
+            try:
+                merged_raw = _run(merged_cmd, cwd=project)
+                merged_prs = json.loads(merged_raw or "[]")
+            except (RuntimeError, ValueError):
+                merged_prs = []
+            if isinstance(merged_prs, list):
+                for pr in merged_prs:
+                    if not isinstance(pr, dict):
+                        continue
+                    ticket = _extract_ticket_from_pr(pr)
+                    if ticket is not None and ticket in pending_tickets and ticket not in reconciled_merged:
+                        reconciled_merged.add(ticket)
+                        _emit_board_event(
+                            project,
+                            repo_slug=resolved_slug,
+                            ticket=ticket,
+                            event="merged",
+                            title=str(pr.get("title") or ""),
+                            harness=harness,
+                            pr_url=str(pr.get("url") or ""),
+                        )
 
     _mark_board_synced(project, repo_slug=repo_slug)
     return {
@@ -688,6 +772,7 @@ def _sync_one(
         "open_pr_count": len(open_prs) if isinstance(open_prs, list) else 0,
         "failed_prs": failed_prs,
         "in_progress": in_progress if isinstance(in_progress, list) else [],
+        "merged_tickets": sorted(reconciled_merged),
     }
 
 
@@ -779,7 +864,7 @@ def cmd_pick(args: argparse.Namespace) -> int:
                 title=str(row.get("title") or ""),
                 size=size,
                 size_rank=size_rank,
-                risk_rank=_parse_risk(body, labels),
+                risk_rank=_parse_risk(body, labels or []),
                 blocked_by=blocked_by,
                 expected_files=parse_expected_files(body),
             )
@@ -977,8 +1062,8 @@ def _slugify_branch(text: str, max_len: int = 40) -> str:
 def _workspace_diff_problems(ws_diff: dict[str, Any]) -> list[str]:
     problems: list[str] = []
     for path in ws_diff.get("changed_files") or []:
-        if gtq.DIFF_PROTECTED_PATH.search(path):
-            problems.append(f"protected path {path}")
+        if guards.DIFF_PROTECTED_PATH.search(path):
+            problems.append(guards.protected_path_problem(path))
     for path in ws_diff.get("symlinks") or []:
         problems.append(f"symlink, submodule or mode change: mode 120000 {path}")
     for item in ws_diff.get("mode_changes") or []:
@@ -1098,6 +1183,20 @@ def _https_origin_url(project: Path, slug: str | None) -> str | None:
     return url or None
 
 
+def _agent_sign_key() -> Path | None:
+    """Return Groundhog's agent Ed25519 signing key path when key and `.pub` both exist."""
+    env_path = os.environ.get("GROUNDHOG_AGENT_SIGN_KEY", "").strip()
+    key_path = (
+        Path(env_path).expanduser()
+        if env_path
+        else (Path.home() / ".config" / "groundhog" / "agent_sign_ed25519")
+    )
+    pub_path = Path(f"{key_path}.pub")
+    if key_path.is_file() and pub_path.is_file():
+        return key_path
+    return None
+
+
 def _commit_ws_git_fallback(
     git_bin: str,
     project: Path,
@@ -1127,25 +1226,38 @@ def _commit_ws_git_fallback(
             shutil.copy2(src, dst, follow_symlinks=False)
 
         _run(["git", "add", "-A"], cwd=tmp_repo)
-        _run(
-            [
-                "git",
+        if Path(git_bin).name == "agent-git":
+            commit_cmd = [git_bin, "commit", "-q", "-m", headline]
+        else:
+            sign_key = _agent_sign_key()
+            signing_flags = (
+                [
+                    "-c",
+                    "gpg.format=ssh",
+                    "-c",
+                    f"user.signingkey={sign_key}",
+                    "-c",
+                    "commit.gpgsign=true",
+                    "-c",
+                    "tag.gpgsign=false",
+                ]
+                if sign_key is not None
+                else ["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+            )
+            commit_cmd = [
+                git_bin,
                 "-c",
                 "user.name=groundhog-agent",
                 "-c",
                 "user.email=agent@groundhog.local",
-                "-c",
-                "commit.gpgsign=false",
-                "-c",
-                "tag.gpgsign=false",
+                *signing_flags,
                 "commit",
                 "-q",
                 "-m",
                 headline,
-            ],
-            cwd=tmp_repo,
-        )
-        problems = gtq.diff_problems(tmp_repo, base_commit, branch)
+            ]
+        _run(commit_cmd, cwd=tmp_repo)
+        problems = guards.diff_problems(tmp_repo, base_commit, branch)
         if problems:
             raise RuntimeError("refusing to ship: " + "; ".join(problems))
         _run([git_bin, "push", "-u", "origin", branch], cwd=tmp_repo)
@@ -1154,7 +1266,7 @@ def _commit_ws_git_fallback(
 def cmd_ship(args: argparse.Namespace) -> int:
     project = Path(args.project).resolve()
     ticket = _parse_ticket_number(args.ticket)
-    default = gtq.default_branch(project)
+    default = guards.default_branch(project)
     base_branch = args.base.removeprefix("origin/") if args.base else default
 
     ws_arg = getattr(args, "ws", None)
@@ -1186,6 +1298,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
         slug = detect_github_slug(project)
         headline = f"{title} (#{ticket})"
 
+        assert ws_dir is not None
         if _can_use_graphql_commit(gh_bin, slug, ws_dir, ws_diff):
             assert slug is not None
             try:
@@ -1206,7 +1319,7 @@ def cmd_ship(args: argparse.Namespace) -> int:
         _validate_branch_name(branch, default)
 
         diff_base = args.base or f"origin/{default}"
-        problems = gtq.diff_problems(project, diff_base, branch)
+        problems = guards.diff_problems(project, diff_base, branch)
         if problems:
             print(
                 f"refusing to ship `{branch}`: " + "; ".join(problems),
@@ -1254,14 +1367,30 @@ def cmd_ship(args: argparse.Namespace) -> int:
     turns = getattr(args, "turns", None)
     _ensure_repo_policy(project, policy=policy)
     merged_queued = False
+    auto_merge_fallback = False
     if policy == "autonomous":
-        _run([gh_bin, "pr", "merge", "--squash", "--auto", "--delete-branch", pr_ref], cwd=project)
+        try:
+            _run([gh_bin, "pr", "merge", "--squash", "--auto", "--delete-branch", pr_ref], cwd=project)
+        except RuntimeError as exc:
+            err_lower = str(exc).lower()
+            if any(
+                marker in err_lower
+                for marker in (
+                    "auto merge is not allowed",
+                    "enablepullrequestautomerge",
+                    "pull request is in clean status",
+                )
+            ):
+                _run([gh_bin, "pr", "merge", "--squash", "--delete-branch", pr_ref], cwd=project)
+                auto_merge_fallback = True
+            else:
+                raise
         merged_queued = True
         _run([gh_bin, "issue", "edit", "--remove-label", "in-progress", str(ticket)], cwd=project)
         _emit_board_event(
             project,
             ticket=ticket,
-            event="shipped",
+            event="merged" if auto_merge_fallback else "shipped",
             title=title,
             harness=harness,
             turns=turns,
@@ -1641,13 +1770,14 @@ _HANDOFF_ADDR_RE = re.compile(
 
 
 def _validate_ls_address(raw_addr: str) -> str:
-    """Ensure ``ANTIGRAVITY_LS_ADDRESS`` is a strict ``host:port`` without scheme, path, or whitespace."""
+    """Ensure the language-server address is a strict ``host:port`` without scheme, path, or whitespace."""
+    env_name = _load_runtime_env().LS_ADDRESS_ENV_VAR
     match = _HANDOFF_ADDR_RE.match(raw_addr)
     if not match:
-        raise ValueError(f"invalid ANTIGRAVITY_LS_ADDRESS: {raw_addr!r}")
+        raise ValueError(f"invalid {env_name}: {raw_addr!r}")
     port = int(match.group(1))
     if not (1 <= port <= 65535):
-        raise ValueError(f"invalid ANTIGRAVITY_LS_ADDRESS port: {raw_addr!r}")
+        raise ValueError(f"invalid {env_name} port: {raw_addr!r}")
     return raw_addr
 
 
@@ -1670,7 +1800,7 @@ def _default_handoff_prompt(status_name: str) -> str:
 
 
 def _mark_handoff_complete(project: Path, conv_id: str, successor_id: str) -> bool:
-    """Record handoff completion in ``.agency/agy-guards-<safe_conv_id>.json`` atomically."""
+    """Record handoff completion in ``.agency/guards-<safe_conv_id>.json`` atomically."""
     safe_conv = re.sub(r"[^A-Za-z0-9_-]", "", conv_id.strip())[:64]
     if not safe_conv:
         return False
@@ -1680,7 +1810,7 @@ def _mark_handoff_complete(project: Path, conv_id: str, successor_id: str) -> bo
         return False
     if agency is None:
         return False
-    state_name = f"agy-guards-{safe_conv}.json"
+    state_name = f"guards-{safe_conv}.json"
     state_path = agency / state_name
     state: dict[str, Any] = {}
     if state_path.is_file() and not state_path.is_symlink():
@@ -1698,7 +1828,7 @@ def _mark_handoff_complete(project: Path, conv_id: str, successor_id: str) -> bo
 
 
 def cmd_handoff(args: argparse.Namespace) -> int:
-    """Spawn a fresh Antigravity continuation session via ConversationService/CreateConversation."""
+    """Spawn a fresh host continuation session via ConversationService/CreateConversation."""
     project = Path(args.project).resolve()
     if args.status:
         raw_status = Path(args.status)
@@ -1722,8 +1852,9 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         )
         return 1
 
-    raw_addr = os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
-    csrf_token = os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    runtime_env = _load_runtime_env()
+    raw_addr = os.environ.get(runtime_env.LS_ADDRESS_ENV_VAR, "")
+    csrf_token = os.environ.get(runtime_env.CSRF_TOKEN_ENV_VAR, "").strip()
     validated_addr = ""
     if raw_addr.strip():
         try:
@@ -1748,12 +1879,8 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     )
     raw_model = args.model if args.model is not None else os.environ.get("AGENCY_HANDOFF_MODEL", "")
     model = raw_model.strip()
-    project_id = os.environ.get("ANTIGRAVITY_PROJECT_ID", "").strip()
-    raw_conv_id = (
-        args.conversation_id
-        if args.conversation_id is not None
-        else os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "")
-    )
+    project_id = os.environ.get(runtime_env.PROJECT_ID_ENV_VAR, "").strip()
+    raw_conv_id = args.conversation_id if args.conversation_id is not None else runtime_env.conversation_id()
     conv_id = raw_conv_id.strip()
 
     payload: dict[str, Any] = {
@@ -1769,7 +1896,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
     url = (
         f"http://{validated_addr}{_HANDOFF_ENDPOINT_PATH}"
         if validated_addr
-        else f"http://<ANTIGRAVITY_LS_ADDRESS>{_HANDOFF_ENDPOINT_PATH}"
+        else f"http://<{runtime_env.LS_ADDRESS_ENV_VAR}>{_HANDOFF_ENDPOINT_PATH}"
     )
 
     if args.dry_run:
@@ -1782,7 +1909,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
                     "headers": {
                         "Content-Type": "application/json",
                         "Connect-Protocol-Version": "1",
-                        "x-antigravity-csrf-token": "<set>" if csrf_token else "<unset>",
+                        runtime_env.CSRF_HEADER_NAME: "<set>" if csrf_token else "<unset>",
                     },
                     "payload": payload,
                     "status_path": str(status_path),
@@ -1796,10 +1923,10 @@ def cmd_handoff(args: argparse.Namespace) -> int:
             _compact_json(
                 {
                     "spawned": False,
-                    "runtime": "non-antigravity",
+                    "runtime": "standalone",
                     "status_path": str(status_path),
                     "reason": (
-                        "ANTIGRAVITY_LS_ADDRESS/ANTIGRAVITY_CSRF_TOKEN not set; "
+                        f"{runtime_env.LS_ADDRESS_ENV_VAR}/{runtime_env.CSRF_TOKEN_ENV_VAR} not set; "
                         "start a fresh session from STATUS.md"
                     ),
                 }
@@ -1813,7 +1940,7 @@ def cmd_handoff(args: argparse.Namespace) -> int:
         headers={
             "Content-Type": "application/json",
             "Connect-Protocol-Version": "1",
-            "x-antigravity-csrf-token": csrf_token,
+            runtime_env.CSRF_HEADER_NAME: csrf_token,
         },
         method="POST",
     )
@@ -1939,7 +2066,7 @@ def cmd_board(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    default_project = os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+    default_project = os.environ.get("AGENCY_PROJECT_DIR") or os.getcwd()
     parser = argparse.ArgumentParser(
         prog="agency-ops",
         description="Deterministic Git/GitHub orchestration CLI for groundhog-agency.",
@@ -1955,9 +2082,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.add_argument(
         "--harness",
-        choices=["claude", "agy", "codex", "unknown"],
         default=None,
-        help="explicit harness attribution for board telemetry",
+        help="explicit runtime/harness attribution for board telemetry",
     )
     p_sync.set_defaults(fn=cmd_sync)
 
@@ -1972,9 +2098,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_claim.add_argument("--project", default=default_project, help="repository root")
     p_claim.add_argument(
         "--harness",
-        choices=["claude", "agy", "codex", "unknown"],
         default=None,
-        help="explicit harness attribution for board telemetry",
+        help="explicit runtime/harness attribution for board telemetry",
     )
     p_claim.add_argument("--turns", type=int, default=None, help="optional turn count for board telemetry")
     p_claim.set_defaults(fn=cmd_claim)
@@ -2001,9 +2126,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ship.add_argument(
         "--harness",
-        choices=["claude", "agy", "codex", "unknown"],
         default=None,
-        help="explicit harness attribution for board telemetry",
+        help="explicit runtime/harness attribution for board telemetry",
     )
     p_ship.add_argument("--turns", type=int, default=None, help="optional turn count for board telemetry")
     p_ship.set_defaults(fn=cmd_ship)
@@ -2024,9 +2148,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_digest.set_defaults(fn=cmd_digest)
 
-    p_handoff = sub.add_parser(
-        "handoff", help="Spawn a fresh Antigravity continuation session from STATUS.md"
-    )
+    p_handoff = sub.add_parser("handoff", help="Spawn a fresh continuation session from STATUS.md")
     p_handoff.add_argument("--project", default=default_project, help="repository root")
     p_handoff.add_argument("--status", default=None, help="path to STATUS.md (default: <project>/STATUS.md)")
     p_handoff.add_argument("--title", default=None, help="override continuation session title")
@@ -2035,7 +2157,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_handoff.add_argument(
         "--conversation-id",
         default=None,
-        help="caller conversation ID (default: ANTIGRAVITY_CONVERSATION_ID)",
+        help="caller conversation ID (default: active host conversation ID)",
     )
     p_handoff.add_argument(
         "--dry-run",
@@ -2098,9 +2220,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_board.add_argument("--repo", default=None, help="filter by repository slug (owner/repo)")
     p_board.add_argument(
         "--harness",
-        choices=["claude", "agy", "codex", "unknown"],
         default=None,
-        help="filter by harness (claude, agy, codex)",
+        help="filter by runtime/harness label",
     )
     p_board.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
     p_board.set_defaults(fn=cmd_board)

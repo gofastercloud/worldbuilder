@@ -1,8 +1,8 @@
 # ruff: noqa
-"""Antigravity run_workflow batch script for /research.
+"""Workflow batch script for /research.
 
 Installed to .agents/workflows/research_batch.py by install.py.
-Uses top-level await with Antigravity's workflow primitives (agent, parallel).
+Uses top-level await with runtime workflow primitives (agent, parallel).
 Accepts `args` dict:
   question   Research question or comparison (or AGENCY_RESEARCH_QUESTION)
   tracks     List of track strings/dicts (optional; auto-decomposed from question)

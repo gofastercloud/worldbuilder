@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import importlib.util
 import json
 import os
 import re
@@ -22,9 +23,14 @@ import tempfile
 from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
+HERE = Path(__file__).resolve().parent
 DEFAULT_BUSY_TIMEOUT_MS = 2000
+DEFAULT_HARNESS = "local"
+_HARNESS_LABEL_RE = re.compile(r"[^a-z0-9_-]+")
+_runtime_env_mod: ModuleType | None = None
 
 VALID_EVENTS = frozenset(
     {
@@ -52,16 +58,6 @@ EVENT_TO_COLUMN: dict[str, str] = {
     "shipped": "shipped",
     "needs_human": "needs_human",
     "merged": "merged",
-}
-
-VALID_HARNESSES = frozenset({"claude", "agy", "codex", "unknown"})
-_HARNESS_ALIASES: dict[str, str] = {
-    "claude": "claude",
-    "claude-code": "claude",
-    "agy": "agy",
-    "antigravity": "agy",
-    "codex": "codex",
-    "unknown": "unknown",
 }
 
 _GITHUB_REMOTE_PATTERNS = (
@@ -215,22 +211,43 @@ def detect_repo_slug(project: Path | str) -> str:
     return root.name or "unknown"
 
 
+def _load_runtime_env() -> ModuleType | None:
+    global _runtime_env_mod
+    if _runtime_env_mod is not None:
+        return _runtime_env_mod
+    for candidate in (HERE / "env.py", HERE.parent / "runtime" / "env.py"):
+        if candidate.is_file():
+            name = "env_for_board"
+            existing = sys.modules.get(name)
+            if existing is not None:
+                _runtime_env_mod = existing
+                return existing
+            spec = importlib.util.spec_from_file_location(name, candidate)
+            if spec is not None and spec.loader is not None:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[name] = mod
+                spec.loader.exec_module(mod)
+                _runtime_env_mod = mod
+                return mod
+    return None
+
+
+def _normalise_harness_label(raw: str | None) -> str:
+    if not raw:
+        return ""
+    cleaned = _HARNESS_LABEL_RE.sub("-", raw.strip().lower()).strip("-_")
+    return cleaned[:32]
+
+
 def detect_harness(explicit: str | None = None) -> str:
-    """Attribute telemetry to `claude`, `agy`, `codex`, or `unknown`."""
-    if explicit is not None:
-        return _HARNESS_ALIASES.get(explicit.strip().lower(), "unknown")
-    env_harness = os.environ.get("AGENCY_HARNESS")
-    if env_harness:
-        return _HARNESS_ALIASES.get(env_harness.strip().lower(), "unknown")
-    if any(
-        os.environ.get(k) for k in ("ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_AGENT", "AGY_CONVERSATION_ID")
-    ):
-        return "agy"
-    if any(os.environ.get(k) for k in ("CLAUDE_PROJECT_DIR", "CLAUDE_CODE_ENTRYPOINT", "CLAUDECODE")):
-        return "claude"
-    if any(os.environ.get(k) for k in ("CODEX_CI", "CODEX_SANDBOX", "CODEX_THREAD_ID")):
-        return "codex"
-    return "unknown"
+    """Resolve runtime/harness label from explicit value, `AGENCY_HARNESS`, or `'local'`."""
+    label = _normalise_harness_label(explicit)
+    if label:
+        return label
+    env_label = _normalise_harness_label(os.environ.get("AGENCY_HARNESS"))
+    if env_label:
+        return env_label
+    return DEFAULT_HARNESS
 
 
 def _read_turns_file(path: Path) -> tuple[int, str, float] | None:
@@ -256,7 +273,7 @@ def _read_turns_file(path: Path) -> tuple[int, str, float] | None:
 
 
 def read_ticket_turns(project: Path | str, ticket: int | str) -> int | None:
-    """Read Antigravity turn count for a ticket from `<project>/.agency/agy-turns-*.json`."""
+    """Read turn count for a ticket from `<project>/.agency/turns-*.json`."""
     ticket_num = _parse_ticket(ticket)
     if ticket_num is None:
         return None
@@ -264,32 +281,56 @@ def read_ticket_turns(project: Path | str, ticket: int | str) -> int | None:
     if agency_dir.is_symlink() or not agency_dir.is_dir():
         return None
 
-    direct = _read_turns_file(agency_dir / f"agy-turns-ticket-{ticket_num}.json")
+    direct_path = agency_dir / f"turns-ticket-{ticket_num}.json"
+    if direct_path.is_symlink():
+        return None
+    direct = _read_turns_file(direct_path)
     if direct is not None:
         return direct[0]
 
     target_label = f"t-{ticket_num}"
     best_match: tuple[float, int] | None = None
     with suppress(OSError):
-        for candidate in sorted(agency_dir.glob("agy-turns-*.json")):
+        for candidate in sorted(agency_dir.glob("turns-*.json")):
             parsed = _read_turns_file(candidate)
             if parsed is None:
                 continue
             turns, label, updated = parsed
-            if label == target_label:
-                if best_match is None or (updated, turns) > best_match:
-                    best_match = (updated, turns)
+            if label == target_label and (best_match is None or (updated, turns) > best_match):
+                best_match = (updated, turns)
     if best_match is not None:
         return best_match[1]
 
-    for env_key in ("ANTIGRAVITY_CONVERSATION_ID", "AGY_CONVERSATION_ID"):
-        raw_conv = os.environ.get(env_key)
-        if raw_conv and raw_conv.strip():
-            safe = re.sub(r"[^A-Za-z0-9_-]", "", raw_conv.strip())[:64]
-            if safe:
-                conv_data = _read_turns_file(agency_dir / f"agy-turns-conv-{safe}.json")
-                if conv_data is not None:
-                    return conv_data[0]
+    runtime_env = _load_runtime_env()
+    raw_conv = (
+        runtime_env.conversation_id()
+        if runtime_env is not None
+        else os.environ.get("AGENCY_CONVERSATION_ID", "")
+    )
+    if raw_conv and raw_conv.strip():
+        safe = re.sub(r"[^A-Za-z0-9_-]", "", raw_conv.strip())[:64]
+        if safe:
+            conv_data = _read_turns_file(agency_dir / f"turns-conv-{safe}.json")
+            if conv_data is not None:
+                return conv_data[0]
+
+    # Fallback: use the freshest active conversation counter updated within the last 2 hours.
+    cutoff = datetime.now(timezone.utc).timestamp() - 7200.0
+    freshest_conv: tuple[float, int] | None = None
+    with suppress(OSError):
+        for candidate in sorted(agency_dir.glob("turns-conv-*.json")):
+            parsed = _read_turns_file(candidate)
+            if parsed is None:
+                continue
+            turns, _label, updated = parsed
+            if (
+                turns > 0
+                and updated >= cutoff
+                and (freshest_conv is None or (updated, turns) > freshest_conv)
+            ):
+                freshest_conv = (updated, turns)
+    if freshest_conv is not None:
+        return freshest_conv[1]
     return None
 
 
@@ -299,7 +340,7 @@ def detect_turns(
     project: Path | str | None = None,
     ticket: int | str | None = None,
 ) -> int | None:
-    """Resolve turn count from explicit value, `<project>/.agency/agy-turns-*.json`, or `AGENCY_TURNS`."""
+    """Resolve turn count from explicit value, `<project>/.agency/turns-*.json`, or `AGENCY_TURNS`."""
     if explicit is not None and not isinstance(explicit, bool):
         return max(0, int(explicit))
     if project is not None and ticket is not None:
@@ -552,6 +593,35 @@ def mark_repo_synced(
         return False
 
 
+def list_active_tickets(
+    repo_slug: str,
+    *,
+    agency_dir: Path | str | None = None,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> set[int]:
+    """Return ticket numbers for `repo_slug` currently not in the `merged` column."""
+    slug = repo_slug.strip()
+    if not slug:
+        return set()
+    try:
+        root = _ensure_safe_dir(agency_home(agency_dir), create=False)
+        db_path = root / "board.db"
+        _check_safe_file(db_path)
+        if not db_path.is_file():
+            return set()
+        conn = open_db(agency_dir=root, busy_timeout_ms=busy_timeout_ms)
+        try:
+            rows = conn.execute(
+                'SELECT ticket FROM tickets WHERE repo_slug = ? AND "column" != ?',
+                (slug, "merged"),
+            ).fetchall()
+        finally:
+            conn.close()
+        return {int(row[0]) for row in rows if row and isinstance(row[0], int)}
+    except (sqlite3.Error, OSError, UnsafeBoardPath):
+        return set()
+
+
 def record_event(
     *,
     repo_slug: str,
@@ -680,12 +750,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rec = sub.add_parser("record", help="record a ticket lifecycle event")
     p_rec.add_argument("--repo", default=None, help="repository slug (owner/repo)")
-    p_rec.add_argument("--project", default=None, help="project directory (for slug and agy-turns fallback)")
+    p_rec.add_argument("--project", default=None, help="project directory (for slug and turns fallback)")
     p_rec.add_argument("--ticket", required=True, help="ticket number")
     p_rec.add_argument("--event", required=True, choices=sorted(VALID_EVENTS), help="lifecycle event name")
     p_rec.add_argument("--title", default="", help="optional ticket title")
     p_rec.add_argument("--column", default=None, help="optional column override")
-    p_rec.add_argument("--harness", default=None, help="harness attribution (claude, agy, codex)")
+    p_rec.add_argument(
+        "--harness", default=None, help="runtime/harness label (default: $AGENCY_HARNESS or 'local')"
+    )
     p_rec.add_argument("--model", default="", help="optional model name")
     p_rec.add_argument("--attempt", type=int, default=None, help="optional attempt number")
     p_rec.add_argument("--turns", type=int, default=None, help="optional turn count")

@@ -1,8 +1,8 @@
 # ruff: noqa
-"""Antigravity run_workflow audit script for /architect.
+"""Workflow audit script for /architect.
 
 Installed to .agents/workflows/architect_audit.py by install.py.
-Uses top-level await with Antigravity's workflow primitives (agent, parallel).
+Uses top-level await with runtime workflow primitives (agent, parallel).
 Accepts `args` dict:
   path          Optional subdirectory/file path filter (default: "")
   days          Git churn lookback window in days (default: 90)
