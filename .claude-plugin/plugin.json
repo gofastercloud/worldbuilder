@@ -5,5 +5,5 @@
   "description": "Build internally consistent fictional worlds: history, geography, climate, economy, peoples, folklore and events linked by causal chains, checked for contradictions and explored in an interactive viewer.",
   "author": { "name": "Dave Barton" },
   "repository": "https://github.com/gofastercloud/worldbuilder",
-  "license": "Apache-2.0"
+  "license": "MIT"
 }
