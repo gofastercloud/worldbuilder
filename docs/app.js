@@ -13,25 +13,25 @@
   // ---- Hero interactive video switcher
   const DEMOS = {
     elderglen: {
-      src: 'assets/demos/demo-elderglen-showcase.mp4',
+      src: 'assets/demos/demo-elderglen-showcase.mp4#t=1.2',
       poster: 'assets/demos/demo-elderglen-showcase.png',
       vtt: 'assets/demos/demo-elderglen-showcase.vtt',
       hasAudio: true,
       caption: '<strong>Realm of Elderglen — Full Narrated Walkthrough.</strong> Unmute for voiceover and auto-ducked orchestral score across 3D causality, tectonic and Parchment maps, 49 artworks, and the Content reader.',
     },
     '3d': {
-      src: 'assets/demos/demo-3d-universe.mp4',
-      poster: 'assets/demos/demo-3d-universe.png',
+      src: 'assets/demos/demo-3d-universe.mp4#t=1.2',
+      poster: 'assets/demos/demo-3d-universe.png?v=2',
       caption: '<strong>3D Causal Universe.</strong> Morph between Constellation, Chronos Helix, Causal Strata, and Orbital Sphere with streaming causal particle FX and radar navigation.',
     },
     dataviz: {
-      src: 'assets/demos/demo-dataviz.mp4',
-      poster: 'assets/demos/demo-dataviz.png',
+      src: 'assets/demos/demo-dataviz.mp4#t=1.2',
+      poster: 'assets/demos/demo-dataviz.png?v=2',
       caption: '<strong>Timeline, Map, Trade &amp; Life.</strong> Animated Bézier causal arcs, Era Density Scrubber, biome halo atlas, 3-column Trade Sankey, and Ecological Web.',
     },
     gallery: {
-      src: 'assets/demos/demo-command-gallery.mp4',
-      poster: 'assets/demos/demo-command-gallery.png',
+      src: 'assets/demos/demo-command-gallery.mp4#t=1.2',
+      poster: 'assets/demos/demo-command-gallery.png?v=2',
       hasAudio: true,
       caption: '<strong>Gallery, Soundtrack &amp; Voices.</strong> Click <em>Unmute Audio</em> to hear the looping Lyria ambient score and voiced characters (<em>Selene</em> &amp; <em>Lyra</em>) across 20 fal.ai artworks, Lightbox, and Telemetry HUD.',
     },
@@ -78,7 +78,9 @@
     if (!prefersReducedMotion?.matches) return;
     document.querySelectorAll('video').forEach((video) => {
       video.removeAttribute('autoplay');
-      video.controls = true;
+      if (!video.closest('.clip-media')) {
+        video.controls = true;
+      }
       video.pause();
     });
   };
@@ -110,6 +112,25 @@
     });
   });
 
+  // ---- Clip plate poster-first playback
+  document.querySelectorAll('.clip-plate').forEach((plate, idx) => {
+    const video = plate.querySelector('video');
+    const playBtn = plate.querySelector('.clip-play-btn');
+    if (!video || !playBtn) return;
+
+    const startClip = () => {
+      playBtn.hidden = true;
+      video.controls = true;
+      if (idx === 2) video.muted = false;
+      video.play().catch(() => {});
+    };
+
+    playBtn.addEventListener('click', startClip);
+    video.addEventListener('ended', () => {
+      playBtn.hidden = false;
+    });
+  });
+
   // ---- Multi-agent install switcher
   const AGENTS = {
     agy: {
@@ -117,18 +138,36 @@
       desc: 'Symlink or clone WorldBuilder into your plugins folder. Antigravity automatically discovers plugin.json, all 15 skills, and mcp_config.json (fal.ai browser OAuth—no API key needed).',
       code: `git clone https://github.com/gofastercloud/worldbuilder.git ~/worldbuilder\nln -s ~/worldbuilder ~/.gemini/config/plugins/worldbuilder`,
       note: 'Open Customizations → WorldBuilder to sign in to fal.ai via OAuth, then ask Antigravity to start a world or illustrate an entity.',
+      specs: [
+        ['Manifest', 'plugin.json auto-discovered'],
+        ['Skills', '15 modular skills on demand'],
+        ['Media MCP', 'mcp_config.json (fal.ai OAuth)'],
+        ['Runtime', 'Python 3.9+ stdlib only'],
+      ],
     },
     claude: {
       title: 'Claude Code & Cowork — Plugin + Slash Commands',
       desc: 'Load directly in Claude Code or upload as a Cowork plugin. Includes 11 /wb-* slash commands and .mcp.json wired to fal.ai OAuth.',
       code: `git clone https://github.com/gofastercloud/worldbuilder.git ~/worldbuilder\nclaude --plugin-dir ~/worldbuilder`,
       note: 'In Cowork: Customize → Plugins → upload the repo zip or add as a marketplace. Try /wb-wizard, /wb-visualise, or /wb-art.',
+      specs: [
+        ['Manifest', '.claude-plugin/plugin.json'],
+        ['Commands', '11 /wb-* workflow shortcuts'],
+        ['Media MCP', '.mcp.json (fal.ai OAuth)'],
+        ['Runtime', 'Python 3.9+ stdlib only'],
+      ],
     },
     codex: {
       title: 'Codex / ChatGPT — Portable Skills Bundle',
       desc: 'Copy or symlink all 15 skill folders together into your Codex skills directory so compile, visualiser, and usage scripts share the vendored PyYAML library.',
       code: `git clone https://github.com/gofastercloud/worldbuilder.git ~/worldbuilder\nmkdir -p ~/.codex/skills\nln -s ~/worldbuilder/skills/* ~/.codex/skills/`,
       note: 'For artwork generation, add the remote Streamable HTTP MCP server https://mcp.fal.ai/mcp-relay with OAuth.',
+      specs: [
+        ['Discovery', '~/.codex/skills/* symlinks'],
+        ['Shared lib', 'Vendored PyYAML in world-validate'],
+        ['Media MCP', 'mcp.fal.ai/mcp-relay (OAuth)'],
+        ['Runtime', 'Python 3.9+ stdlib only'],
+      ],
     },
   };
 
@@ -221,7 +260,27 @@
     const note = document.createElement('p');
     note.className = 'agent-note';
     note.textContent = a.note;
-    agentPanel.append(head, wrap, note);
+
+    const mainCol = document.createElement('div');
+    mainCol.className = 'agent-main';
+    mainCol.append(head, wrap, note);
+
+    const specCol = document.createElement('dl');
+    specCol.className = 'agent-specs';
+    (a.specs || []).forEach(([k, v]) => {
+      const row = document.createElement('div');
+      const dt = document.createElement('dt');
+      dt.textContent = k;
+      const dd = document.createElement('dd');
+      dd.textContent = v;
+      row.append(dt, dd);
+      specCol.appendChild(row);
+    });
+
+    const layout = document.createElement('div');
+    layout.className = 'agent-layout';
+    layout.append(mainCol, specCol);
+    agentPanel.appendChild(layout);
   }
 
   function activateAgent(key, focusTab = false) {
@@ -280,11 +339,36 @@
     ['world-compile', 'Export chapters into clean Markdown or single-file HTML manuscripts'],
   ];
 
+  const SKILL_PHASES = {
+    worldbuilding: 'design',
+    'world-wizard': 'design',
+    'geography-and-climate': 'design',
+    'economy-and-trade': 'design',
+    peoples: 'design',
+    'magic-systems': 'design',
+    'history-and-events': 'design',
+    'folklore-and-traditions': 'design',
+    'world-validate': 'atlas',
+    'world-visualiser': 'atlas',
+    'world-art': 'atlas',
+    writing: 'write',
+    'world-review': 'write',
+    'prose-check': 'write',
+    'world-compile': 'write',
+  };
+
   const skillsGrid = document.getElementById('skills-grid');
-  if (skillsGrid) {
+  const skillFilterBtns = Array.from(document.querySelectorAll('.skills-filter'));
+
+  function renderSkills(phase = 'all') {
+    if (!skillsGrid) return;
+    skillsGrid.innerHTML = '';
     SKILLS.forEach(([name, desc], idx) => {
+      const itemPhase = SKILL_PHASES[name] || 'design';
+      if (phase !== 'all' && itemPhase !== phase) return;
       const item = document.createElement('li');
       item.className = 'skill-item';
+      item.dataset.phase = itemPhase;
       const num = document.createElement('span');
       num.className = 'skill-num';
       num.textContent = String(idx + 1).padStart(2, '0');
@@ -298,6 +382,19 @@
       skillsGrid.appendChild(item);
     });
   }
+
+  renderSkills('all');
+  skillFilterBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const phase = btn.dataset.phase || 'all';
+      skillFilterBtns.forEach((b) => {
+        const on = b === btn;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', String(on));
+      });
+      renderSkills(phase);
+    });
+  });
 
   // ---- Artwork Lightbox
   const lb = document.getElementById('lightbox');
