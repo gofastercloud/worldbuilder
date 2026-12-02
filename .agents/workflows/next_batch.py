@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -116,13 +117,87 @@ def _tool_script(filename: str) -> str:
     return str(Path(".agents") / filename)
 
 
-def _run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, cwd=PROJECT, capture_output=True, text=True, check=False)
+def _run_cmd(
+    cmd: list[str],
+    *,
+    check: bool = True,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["AGENCY_HARNESS"] = "agy"
+    if extra_env:
+        env.update(extra_env)
+    proc = subprocess.run(cmd, cwd=PROJECT, env=env, capture_output=True, text=True, check=False)
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "command failed").strip().splitlines()
         msg = detail[-1] if detail else f"exit {proc.returncode}"
         raise RuntimeError(f"{' '.join(cmd[:3])}: {msg}")
     return proc
+
+
+def _read_turns_json(path: Path) -> tuple[int, str, float] | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    turns = loaded.get("turns")
+    if not isinstance(turns, int) or isinstance(turns, bool) or turns < 0:
+        return None
+    label = str(loaded.get("label") or "")
+    raw_updated = loaded.get("updatedAt")
+    updated = (
+        float(raw_updated) if isinstance(raw_updated, (int, float)) and not isinstance(raw_updated, bool) else 0.0
+    )
+    return (turns, label, updated)
+
+
+def _read_ticket_turns(ticket_num: int, *agent_outputs: Any) -> int | None:
+    agent_total = 0
+    for raw in agent_outputs:
+        parsed = _parse_agent_result(raw)
+        for key in ("turns", "turn_count", "turnCount"):
+            val = parsed.get(key)
+            if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+                agent_total += val
+                break
+
+    file_turns: int | None = None
+    agency_dir = PROJECT / ".agency"
+    if not agency_dir.is_symlink() and agency_dir.is_dir():
+        direct = _read_turns_json(agency_dir / f"agy-turns-ticket-{ticket_num}.json")
+        if direct is not None:
+            file_turns = direct[0]
+        else:
+            target_label = f"t-{ticket_num}"
+            best: tuple[float, int] | None = None
+            try:
+                for candidate in sorted(agency_dir.glob("agy-turns-*.json")):
+                    parsed_file = _read_turns_json(candidate)
+                    if parsed_file is not None and parsed_file[1] == target_label:
+                        cand_key = (parsed_file[2], parsed_file[0])
+                        if best is None or cand_key > best:
+                            best = cand_key
+            except OSError:
+                pass
+            if best is not None:
+                file_turns = best[1]
+            else:
+                for env_key in ("ANTIGRAVITY_CONVERSATION_ID", "AGY_CONVERSATION_ID"):
+                    raw_conv = os.environ.get(env_key)
+                    if raw_conv and raw_conv.strip():
+                        safe = re.sub(r"[^A-Za-z0-9_-]", "", raw_conv.strip())[:64]
+                        if safe:
+                            conv_data = _read_turns_json(agency_dir / f"agy-turns-conv-{safe}.json")
+                            if conv_data is not None:
+                                file_turns = conv_data[0]
+                                break
+
+    candidates = [v for v in (agent_total if agent_total > 0 else None, file_turns) if v is not None and v > 0]
+    return max(candidates) if candidates else None
 
 
 def _run_json(cmd: list[str], *, allow_nonzero: bool = False) -> dict[str, Any]:
@@ -179,7 +254,16 @@ def _mark_needs_human(ticket_num: int) -> None:
     )
 
 
-def _record_verdict(gtq_py: str, ticket_num: int, attempt: int, result: str, reason: str) -> None:
+def _record_verdict(
+    gtq_py: str,
+    ticket_num: int,
+    attempt: int,
+    result: str,
+    reason: str,
+    *,
+    turns: int | None = None,
+) -> None:
+    extra_env = {"AGENCY_TURNS": str(turns)} if turns is not None else None
     _run_cmd(
         [
             sys.executable,
@@ -196,6 +280,7 @@ def _record_verdict(gtq_py: str, ticket_num: int, attempt: int, result: str, rea
             (reason or result)[:200],
         ],
         check=False,
+        extra_env=extra_env,
     )
 
 
@@ -297,6 +382,7 @@ async def _precheck_and_review(item: dict[str, Any]) -> dict[str, Any]:
 
     review_reason = ""
     findings: list[dict[str, Any]] = []
+    agent_outputs: list[Any] = [impl]
 
     for attempt in (1, 2):
         if attempt == 2:
@@ -315,6 +401,7 @@ async def _precheck_and_review(item: dict[str, Any]) -> dict[str, Any]:
                 schema=IMPLEMENTER_SCHEMA,
             )
             retry_impl = _parse_agent_result(raw_retry)
+            agent_outputs.append(retry_impl)
             retry_blocked = str(retry_impl.get("blocked") or "").strip()
             if retry_blocked:
                 review_reason = retry_blocked
@@ -338,7 +425,8 @@ async def _precheck_and_review(item: dict[str, Any]) -> dict[str, Any]:
         if not precheck.get("passed"):
             findings = _findings_from_precheck(precheck)
             review_reason = "; ".join(str(b) for b in (precheck.get("blockers") or ["precheck failed"]))
-            await asyncio.to_thread(_record_verdict, gtq_py, num, attempt, "FAIL", review_reason)
+            turns = _read_ticket_turns(num, *agent_outputs)
+            await asyncio.to_thread(_record_verdict, gtq_py, num, attempt, "FAIL", review_reason, turns=turns)
             continue
 
         raw_rev = await agent(  # type: ignore[name-defined]  # noqa: F821
@@ -349,11 +437,13 @@ async def _precheck_and_review(item: dict[str, Any]) -> dict[str, Any]:
             schema=REVIEWER_SCHEMA,
         )
         review = _parse_agent_result(raw_rev)
+        agent_outputs.append(review)
         verdict = str(review.get("verdict") or "FAIL").upper()
         review_reason = str(review.get("reason") or verdict)
         raw_findings = review.get("findings")
         findings = raw_findings if isinstance(raw_findings, list) and raw_findings else []
-        await asyncio.to_thread(_record_verdict, gtq_py, num, attempt, verdict, review_reason)
+        turns = _read_ticket_turns(num, *agent_outputs)
+        await asyncio.to_thread(_record_verdict, gtq_py, num, attempt, verdict, review_reason, turns=turns)
 
         if verdict == "PASS":
             return {
@@ -362,6 +452,7 @@ async def _precheck_and_review(item: dict[str, Any]) -> dict[str, Any]:
                 "ws_dir": ws_dir,
                 "passed": True,
                 "reason": review_reason,
+                "turns": turns,
             }
         if not findings:
             findings = [
@@ -379,6 +470,7 @@ async def _precheck_and_review(item: dict[str, Any]) -> dict[str, Any]:
         "ws_dir": ws_dir,
         "passed": False,
         "reason": review_reason or "reviewer FAIL",
+        "turns": _read_ticket_turns(num, *agent_outputs),
     }
 
 
@@ -394,7 +486,7 @@ stop_reason = "batch-complete"
 
 while processed < MAX_TOTAL:
     _enter_phase("Sync & Pick")
-    sync_state = _run_json([sys.executable, "-I", ops_py, "sync", "--project", str(PROJECT)])
+    sync_state = _run_json([sys.executable, "-I", ops_py, "sync", "--project", str(PROJECT), "--harness", "agy"])
     failed_prs = sync_state.get("failed_prs") or []
     if failed_prs:
         needs_human.extend({"ticket": pr.get("ticket"), "reason": "pr-checks-failed"} for pr in failed_prs)
@@ -411,7 +503,7 @@ while processed < MAX_TOTAL:
     work_items: list[dict[str, Any]] = []
     for ticket in selected:
         num = int(ticket["number"])
-        _run_json([sys.executable, "-I", ops_py, "claim", str(num), "--project", str(PROJECT)])
+        _run_json([sys.executable, "-I", ops_py, "claim", str(num), "--project", str(PROJECT), "--harness", "agy"])
         ws_data = _run_json(
             [sys.executable, "-I", ops_py, "ws", "create", str(num), "--project", str(PROJECT), "--force"]
         )
@@ -451,24 +543,28 @@ while processed < MAX_TOTAL:
 
         ws_dir = str(outcome["ws_dir"])
         review_reason = str(outcome["reason"] or "PASS")
+        ticket_turns = outcome.get("turns")
         _enter_phase(f"Ship #{num}")
-        ship_res = _run_json(
-            [
-                sys.executable,
-                "-I",
-                ops_py,
-                "ship",
-                str(num),
-                "--ws",
-                ws_dir,
-                "--project",
-                str(PROJECT),
-                "--verdict",
-                "PASS",
-                "--reason",
-                review_reason[:200],
-            ]
-        )
+        ship_cmd = [
+            sys.executable,
+            "-I",
+            ops_py,
+            "ship",
+            str(num),
+            "--ws",
+            ws_dir,
+            "--project",
+            str(PROJECT),
+            "--verdict",
+            "PASS",
+            "--reason",
+            review_reason[:200],
+            "--harness",
+            "agy",
+        ]
+        if isinstance(ticket_turns, int) and not isinstance(ticket_turns, bool) and ticket_turns > 0:
+            ship_cmd.extend(["--turns", str(ticket_turns)])
+        ship_res = _run_json(ship_cmd)
         shipped.append(ship_res)
         processed += 1
 

@@ -194,6 +194,89 @@ def read_meta(ws_dir: Path) -> dict[str, Any]:
     return data
 
 
+def _clear_obstructing_parents(ws_dir: Path, dst: Path) -> None:
+    """Remove any file or symlink occupying an ancestor directory of `dst` inside `ws_dir`."""
+    cur = ws_dir
+    for part in dst.relative_to(ws_dir).parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink() or cur.is_file():
+            cur.unlink()
+
+
+def _overlay_base_commit(project: Path, ws_dir: Path, base_commit: str) -> None:
+    """Ensure tracked files in `ws_dir` match `base_commit` without mutating `project`."""
+    raw = _git_bytes(
+        project,
+        ["diff", "--raw", "-z", "--no-renames", "--no-abbrev", base_commit],
+    )
+    if not raw:
+        return
+
+    tokens = raw.split(b"\x00")
+    to_remove: list[str] = []
+    to_restore: list[tuple[str, str, str]] = []
+    idx = 0
+    while idx + 1 < len(tokens):
+        header_bytes = tokens[idx]
+        if not header_bytes:
+            idx += 1
+            continue
+        path_bytes = tokens[idx + 1]
+        idx += 2
+        header = header_bytes.decode("ascii", errors="replace").lstrip(":")
+        parts = header.split(" ")
+        if len(parts) < 5 or not path_bytes:
+            continue
+        src_mode, dst_mode, src_oid = parts[0], parts[1], parts[2]
+        if src_mode == "160000" or dst_mode == "160000":
+            continue
+        rel = path_bytes.decode("utf-8", errors="surrogateescape")
+        rel_path = Path(rel)
+        if (
+            not rel_path.parts
+            or rel_path.is_absolute()
+            or ".." in rel_path.parts
+            or rel_path.parts[0] in EXCLUDED_NAMES
+        ):
+            continue
+        if src_mode == "000000" or set(src_oid) == {"0"}:
+            to_remove.append(rel)
+        else:
+            to_restore.append((rel, src_mode, src_oid))
+
+    for rel in to_remove:
+        dst = ws_dir / rel
+        if dst.is_symlink() or dst.is_file():
+            dst.unlink()
+        elif dst.is_dir():
+            shutil.rmtree(dst)
+        parent = dst.parent
+        while parent != ws_dir and parent.is_dir():
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+
+    if not to_restore:
+        return
+
+    blobs = _read_git_blobs(project, (oid for _, _, oid in to_restore))
+    for rel, mode, oid in to_restore:
+        dst = ws_dir / rel
+        _clear_obstructing_parents(ws_dir, dst)
+        if dst.is_dir() and not dst.is_symlink():
+            shutil.rmtree(dst)
+        data = blobs[oid]
+        if mode == "120000":
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.unlink(missing_ok=True)
+            os.symlink(os.fsdecode(data), dst)
+        else:
+            _write_atomic(dst, data)
+            os.chmod(dst, 0o755 if mode == "100755" else 0o644)
+
+
 def create_workspace(
     project: Path,
     ticket: int,
@@ -219,6 +302,7 @@ def create_workspace(
             raise ValueError(f"workspace already exists: {ws_dir}")
 
     copy_mode = _copy_workspace_tree(project_root, ws_dir)
+    _overlay_base_commit(project_root, ws_dir, base_commit)
     created_at = datetime.now(timezone.utc).isoformat()
     meta: dict[str, Any] = {
         "ticket": t,

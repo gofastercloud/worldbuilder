@@ -11,11 +11,13 @@ block callers if SQLite is locked or unavailable.
 
 from __future__ import annotations
 
+import argparse
 import configparser
 import json
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 from contextlib import suppress
 from datetime import datetime, timezone
@@ -231,6 +233,85 @@ def detect_harness(explicit: str | None = None) -> str:
     return "unknown"
 
 
+def _read_turns_file(path: Path) -> tuple[int, str, float] | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    turns = loaded.get("turns")
+    if not isinstance(turns, int) or isinstance(turns, bool) or turns < 0:
+        return None
+    label = str(loaded.get("label") or "")
+    raw_updated = loaded.get("updatedAt")
+    updated = (
+        float(raw_updated)
+        if isinstance(raw_updated, (int, float)) and not isinstance(raw_updated, bool)
+        else 0.0
+    )
+    return (turns, label, updated)
+
+
+def read_ticket_turns(project: Path | str, ticket: int | str) -> int | None:
+    """Read Antigravity turn count for a ticket from `<project>/.agency/agy-turns-*.json`."""
+    ticket_num = _parse_ticket(ticket)
+    if ticket_num is None:
+        return None
+    agency_dir = Path(project).resolve() / ".agency"
+    if agency_dir.is_symlink() or not agency_dir.is_dir():
+        return None
+
+    direct = _read_turns_file(agency_dir / f"agy-turns-ticket-{ticket_num}.json")
+    if direct is not None:
+        return direct[0]
+
+    target_label = f"t-{ticket_num}"
+    best_match: tuple[float, int] | None = None
+    with suppress(OSError):
+        for candidate in sorted(agency_dir.glob("agy-turns-*.json")):
+            parsed = _read_turns_file(candidate)
+            if parsed is None:
+                continue
+            turns, label, updated = parsed
+            if label == target_label:
+                if best_match is None or (updated, turns) > best_match:
+                    best_match = (updated, turns)
+    if best_match is not None:
+        return best_match[1]
+
+    for env_key in ("ANTIGRAVITY_CONVERSATION_ID", "AGY_CONVERSATION_ID"):
+        raw_conv = os.environ.get(env_key)
+        if raw_conv and raw_conv.strip():
+            safe = re.sub(r"[^A-Za-z0-9_-]", "", raw_conv.strip())[:64]
+            if safe:
+                conv_data = _read_turns_file(agency_dir / f"agy-turns-conv-{safe}.json")
+                if conv_data is not None:
+                    return conv_data[0]
+    return None
+
+
+def detect_turns(
+    explicit: int | None = None,
+    *,
+    project: Path | str | None = None,
+    ticket: int | str | None = None,
+) -> int | None:
+    """Resolve turn count from explicit value, `<project>/.agency/agy-turns-*.json`, or `AGENCY_TURNS`."""
+    if explicit is not None and not isinstance(explicit, bool):
+        return max(0, int(explicit))
+    if project is not None and ticket is not None:
+        from_file = read_ticket_turns(project, ticket)
+        if from_file is not None:
+            return from_file
+    raw_env = os.environ.get("AGENCY_TURNS")
+    if raw_env and raw_env.strip().isdigit():
+        return int(raw_env.strip())
+    return None
+
+
 def _parse_ticket(ticket: int | str) -> int | None:
     if isinstance(ticket, bool):
         return None
@@ -342,6 +423,10 @@ def register_repo(
         if item_slug == resolved_slug or item_path == repo_path:
             if isinstance(item.get("registered_at"), str) and item["registered_at"]:
                 registered_at = item["registered_at"]
+            if resolved_policy == "unknown":
+                existing_policy = str(item.get("policy") or "").strip()
+                if existing_policy and existing_policy != "unknown":
+                    resolved_policy = existing_policy
             continue
         kept.append(item)
 
@@ -379,35 +464,89 @@ def register_repo(
     return entry
 
 
+def get_repo_policy(
+    repo_slug: str,
+    *,
+    agency_dir: Path | str | None = None,
+    busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+) -> str:
+    """Return stored policy for `repo_slug` from `board.db` or `repos.json` (default `'unknown'`)."""
+    slug = repo_slug.strip()
+    if not slug:
+        return "unknown"
+    root = agency_home(agency_dir)
+    db_path = root / "board.db"
+    if db_path.exists() and not db_path.is_symlink():
+        with suppress(sqlite3.Error, OSError, UnsafeBoardPath):
+            conn = open_db(agency_dir=root, busy_timeout_ms=busy_timeout_ms)
+            try:
+                row = conn.execute("SELECT policy FROM repos WHERE slug = ?", (slug,)).fetchone()
+                if row and isinstance(row[0], str) and row[0].strip() and row[0].strip() != "unknown":
+                    return row[0].strip()
+            finally:
+                conn.close()
+    with suppress(OSError, UnsafeBoardPath):
+        for item in load_repos(agency_dir=root):
+            if str(item.get("slug") or "").strip() == slug:
+                pol = str(item.get("policy") or "").strip()
+                if pol and pol != "unknown":
+                    return pol
+    return "unknown"
+
+
 def mark_repo_synced(
     repo_slug: str,
     path: Path | str = "",
     *,
+    policy: str | None = None,
     agency_dir: Path | str | None = None,
     busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
 ) -> bool:
-    """Best-effort update of `repos.last_synced_at`."""
+    """Best-effort update of `repos.last_synced_at` (and policy when known)."""
     slug = repo_slug.strip()
     if not slug:
         return False
     now = _utc_now()
     repo_path = str(Path(path).resolve()) if path else ""
+    resolved_policy = (policy or "unknown").strip() or "unknown"
     try:
         conn = open_db(agency_dir=agency_dir, busy_timeout_ms=busy_timeout_ms)
         try:
             conn.execute(
                 """
                 INSERT INTO repos (slug, path, policy, registered_at, last_synced_at)
-                VALUES (?, ?, 'unknown', ?, ?)
+                VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT(slug) DO UPDATE SET
                     path = CASE WHEN excluded.path != '' THEN excluded.path ELSE repos.path END,
+                    policy = CASE
+                        WHEN excluded.policy != 'unknown' THEN excluded.policy
+                        ELSE repos.policy
+                    END,
                     last_synced_at = excluded.last_synced_at
                 """,
-                (slug, repo_path, now, now),
+                (slug, repo_path, resolved_policy, now, now),
             )
             conn.commit()
         finally:
             conn.close()
+        if resolved_policy != "unknown":
+            with suppress(OSError, UnsafeBoardPath):
+                root = _ensure_safe_dir(agency_home(agency_dir), create=False)
+                repos_path = root / "repos.json"
+                if repos_path.exists():
+                    existing = load_repos(agency_dir=root)
+                    changed = False
+                    for item in existing:
+                        item_slug = str(item.get("slug") or "")
+                        item_path = str(item.get("path") or "")
+                        if item_slug == slug or (repo_path and item_path == repo_path):
+                            cur_pol = str(item.get("policy") or "").strip()
+                            if not cur_pol or cur_pol == "unknown":
+                                item["policy"] = resolved_policy
+                                item["updated_at"] = now
+                                changed = True
+                    if changed:
+                        _write_json_atomic(root, "repos.json", {"repos": existing})
         return True
     except (sqlite3.Error, OSError, UnsafeBoardPath):
         return False
@@ -426,6 +565,7 @@ def record_event(
     turns: int | None = None,
     pr_url: str = "",
     recorded_at: str | None = None,
+    project: Path | str | None = None,
     agency_dir: Path | str | None = None,
     busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
 ) -> bool:
@@ -442,7 +582,8 @@ def record_event(
     resolved_model = model.strip()
     resolved_pr_url = pr_url.strip()
     ev_attempt = max(0, int(attempt)) if attempt is not None else 0
-    ev_turns = max(0, int(turns)) if turns is not None else 0
+    resolved_turns = detect_turns(turns, project=project, ticket=ticket_num)
+    ev_turns = max(0, int(resolved_turns)) if resolved_turns is not None else 0
     ts = (recorded_at or "").strip() or _utc_now()
 
     try:
@@ -519,7 +660,7 @@ def record_event(
                     resolved_pr_url,
                     ts,
                     attempt,
-                    turns,
+                    resolved_turns,
                 ),
             )
             conn.commit()
@@ -528,3 +669,64 @@ def record_event(
         return True
     except (sqlite3.Error, OSError, UnsafeBoardPath):
         return False
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="board.py",
+        description="Record telemetry events and register repos in ~/.agency/board.db.",
+    )
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_rec = sub.add_parser("record", help="record a ticket lifecycle event")
+    p_rec.add_argument("--repo", default=None, help="repository slug (owner/repo)")
+    p_rec.add_argument("--project", default=None, help="project directory (for slug and agy-turns fallback)")
+    p_rec.add_argument("--ticket", required=True, help="ticket number")
+    p_rec.add_argument("--event", required=True, choices=sorted(VALID_EVENTS), help="lifecycle event name")
+    p_rec.add_argument("--title", default="", help="optional ticket title")
+    p_rec.add_argument("--column", default=None, help="optional column override")
+    p_rec.add_argument("--harness", default=None, help="harness attribution (claude, agy, codex)")
+    p_rec.add_argument("--model", default="", help="optional model name")
+    p_rec.add_argument("--attempt", type=int, default=None, help="optional attempt number")
+    p_rec.add_argument("--turns", type=int, default=None, help="optional turn count")
+    p_rec.add_argument("--pr-url", default="", help="optional pull request URL")
+    p_rec.add_argument("--agency-dir", default=None, help="override AGENCY_HOME directory")
+
+    p_reg = sub.add_parser("register", help="register a repository in repos.json and board.db")
+    p_reg.add_argument("path", help="path to repository root")
+    p_reg.add_argument("--slug", default=None, help="repository slug (owner/repo)")
+    p_reg.add_argument("--policy", default="unknown", help="repo policy (autonomous, human-review, unknown)")
+    p_reg.add_argument("--agency-dir", default=None, help="override AGENCY_HOME directory")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.cmd == "record":
+        project = Path(args.project).resolve() if args.project else None
+        slug = (args.repo or "").strip() or (detect_repo_slug(project) if project is not None else "")
+        ok = record_event(
+            repo_slug=slug,
+            ticket=args.ticket,
+            event=args.event,
+            title=args.title,
+            column=args.column,
+            harness=args.harness,
+            model=args.model,
+            attempt=args.attempt,
+            turns=args.turns,
+            pr_url=args.pr_url,
+            project=project,
+            agency_dir=args.agency_dir,
+        )
+        return 0 if ok else 1
+    if args.cmd == "register":
+        register_repo(args.path, slug=args.slug, policy=args.policy, agency_dir=args.agency_dir)
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

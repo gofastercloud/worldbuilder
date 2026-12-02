@@ -10,12 +10,19 @@ Stdlib only (Python 3.9+).
 
 from __future__ import annotations
 
+import argparse
 import html
 import importlib.util
 import json
+import os
 import re
+import signal
+import socket
 import sqlite3
+import subprocess
 import sys
+import tempfile
+import time
 from contextlib import suppress
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +36,8 @@ HERE = Path(__file__).resolve().parent
 BIND_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 POLL_INTERVAL_SECONDS = 5
+PID_FILENAME = "board.pid"
+LOG_FILENAME = "board.log"
 
 COLUMNS: tuple[tuple[str, str], ...] = (
     ("ready", "Ready"),
@@ -1212,3 +1221,322 @@ def serve_board(
     finally:
         server.server_close()
     return 0
+
+
+def _resolve_agency_dir(agency_dir: Path | str | None = None) -> Path:
+    board = _load_board()
+    if agency_dir is not None:
+        return Path(agency_dir).expanduser().resolve()
+    return Path(board.agency_home())
+
+
+def _ensure_safe_dir(directory: Path) -> Path:
+    if directory.is_symlink():
+        raise ValueError(f"refusing symlinked agency directory: {directory}")
+    directory.mkdir(parents=True, exist_ok=True)
+    with suppress(OSError):
+        os.chmod(directory, 0o700)
+    return directory
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _is_port_listening(port: int, host: str = BIND_HOST, timeout: float = 0.25) -> bool:
+    if port <= 0:
+        return False
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _read_pid_state(agency_dir: Path) -> dict[str, Any] | None:
+    pid_path = agency_dir / PID_FILENAME
+    if pid_path.is_symlink() or not pid_path.is_file():
+        return None
+    try:
+        data = json.loads(pid_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    port = data.get("port")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        return None
+    return data
+
+
+def _write_pid_state(agency_dir: Path, state: dict[str, Any]) -> Path:
+    safe_dir = _ensure_safe_dir(agency_dir)
+    pid_path = safe_dir / PID_FILENAME
+    if pid_path.is_symlink():
+        raise ValueError(f"refusing symlinked PID file: {pid_path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=".board-pid-", suffix=".tmp", dir=str(safe_dir))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        with suppress(OSError):
+            os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, pid_path)
+    except OSError:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+    return pid_path
+
+
+def _remove_pid_state(agency_dir: Path) -> None:
+    pid_path = agency_dir / PID_FILENAME
+    if not pid_path.is_symlink() and pid_path.exists():
+        with suppress(OSError):
+            pid_path.unlink()
+
+
+def daemon_status(*, agency_dir: Path | str | None = None) -> dict[str, Any]:
+    """Return status of the background Kanban board daemon, pruning stale PID files."""
+    resolved_dir = _resolve_agency_dir(agency_dir)
+    log_path = resolved_dir / LOG_FILENAME
+    state = _read_pid_state(resolved_dir)
+    if state is None:
+        return {"running": False, "pid": None, "port": None, "url": "", "log": str(log_path)}
+    pid = int(state["pid"])
+    port = int(state["port"])
+    if _is_pid_alive(pid) and _is_port_listening(port):
+        return {
+            "running": True,
+            "pid": pid,
+            "port": port,
+            "url": f"http://{BIND_HOST}:{port}/",
+            "started_at": str(state.get("started_at") or ""),
+            "log": str(log_path),
+        }
+    _remove_pid_state(resolved_dir)
+    return {"running": False, "pid": None, "port": None, "url": "", "log": str(log_path)}
+
+
+def start_daemon(
+    port: int = DEFAULT_PORT,
+    *,
+    agency_dir: Path | str | None = None,
+    wait_timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Start the Kanban board web UI as a detached background daemon on `127.0.0.1`."""
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        raise ValueError(f"invalid daemon port: {port!r}")
+    resolved_dir = _ensure_safe_dir(_resolve_agency_dir(agency_dir))
+    current = daemon_status(agency_dir=resolved_dir)
+    if current["running"]:
+        return {**current, "already_running": True}
+
+    if _is_port_listening(port):
+        raise RuntimeError(f"port {port} on {BIND_HOST} is already in use by another process")
+
+    log_path = resolved_dir / LOG_FILENAME
+    if log_path.is_symlink():
+        raise ValueError(f"refusing symlinked log file: {log_path}")
+
+    cmd = [
+        sys.executable,
+        "-I",
+        str(Path(__file__).resolve()),
+        "up",
+        "--foreground",
+        "--port",
+        str(port),
+        "--agency-dir",
+        str(resolved_dir),
+    ]
+    with log_path.open("a", encoding="utf-8") as log_fh:
+        with suppress(OSError):
+            os.chmod(log_path, 0o600)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+            close_fds=True,
+        )
+
+    deadline = time.monotonic() + max(0.2, wait_timeout)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"board daemon exited early (code {proc.returncode}); see {log_path}")
+        if _is_port_listening(port, timeout=0.15):
+            state: dict[str, Any] = {
+                "pid": proc.pid,
+                "port": port,
+                "host": BIND_HOST,
+                "url": f"http://{BIND_HOST}:{port}/",
+                "started_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            _write_pid_state(resolved_dir, state)
+            return {
+                "running": True,
+                "already_running": False,
+                "pid": proc.pid,
+                "port": port,
+                "url": state["url"],
+                "started_at": state["started_at"],
+                "log": str(log_path),
+            }
+        time.sleep(0.05)
+
+    with suppress(OSError):
+        proc.terminate()
+    raise RuntimeError(f"board daemon did not bind {BIND_HOST}:{port} within {wait_timeout:.1f}s")
+
+
+def stop_daemon(
+    *,
+    agency_dir: Path | str | None = None,
+    wait_timeout: float = 3.0,
+) -> dict[str, Any]:
+    """Stop the background Kanban board daemon if running."""
+    resolved_dir = _resolve_agency_dir(agency_dir)
+    state = _read_pid_state(resolved_dir)
+    if state is None:
+        return {"stopped": False, "was_running": False, "pid": None}
+    pid = int(state["pid"])
+    if not _is_pid_alive(pid):
+        _remove_pid_state(resolved_dir)
+        return {"stopped": False, "was_running": False, "pid": pid}
+
+    with suppress(OSError):
+        os.kill(pid, signal.SIGTERM)
+    deadline = time.monotonic() + max(0.2, wait_timeout)
+    while time.monotonic() < deadline and _is_pid_alive(pid):
+        time.sleep(0.05)
+    if _is_pid_alive(pid):
+        with suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+        time.sleep(0.05)
+    _remove_pid_state(resolved_dir)
+    return {"stopped": True, "was_running": True, "pid": pid}
+
+
+def restart_daemon(
+    port: int = DEFAULT_PORT,
+    *,
+    agency_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Restart the background Kanban board daemon."""
+    stop_daemon(agency_dir=agency_dir)
+    return start_daemon(port=port, agency_dir=agency_dir)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agency-board",
+        description="Local multi-project Kanban CLI and background loopback daemon for groundhog-agency.",
+    )
+    parser.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_cli = sub.add_parser("cli", help="Print compact terminal Kanban summary (default)")
+    p_cli.add_argument("--repo", default=None, help="filter by repository slug (owner/repo)")
+    p_cli.add_argument(
+        "--harness",
+        choices=["claude", "agy", "codex", "unknown"],
+        default=None,
+        help="filter by harness (claude, agy, codex)",
+    )
+    p_cli.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
+
+    p_up = sub.add_parser(
+        "up",
+        aliases=["start", "serve"],
+        help="Start the local 127.0.0.1 Kanban web UI (background daemon by default)",
+    )
+    p_up.add_argument("--port", type=int, default=DEFAULT_PORT, help="loopback port (default: 8765)")
+    p_up.add_argument(
+        "--foreground",
+        action="store_true",
+        help="run attached in the foreground instead of daemonising",
+    )
+    p_up.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
+
+    p_down = sub.add_parser("down", aliases=["stop"], help="Stop the background Kanban daemon")
+    p_down.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
+
+    p_restart = sub.add_parser("restart", help="Restart the background Kanban daemon")
+    p_restart.add_argument("--port", type=int, default=DEFAULT_PORT, help="loopback port (default: 8765)")
+    p_restart.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
+
+    p_status = sub.add_parser("status", help="Show background Kanban daemon status")
+    p_status.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
+
+    sub.add_parser("sync", help="Run ops.py sync --all across all registered repos")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cmd = args.cmd or "cli"
+    agency_dir = getattr(args, "agency_dir", None)
+    try:
+        if cmd == "cli":
+            state = load_board_state(
+                agency_dir=agency_dir,
+                repo=getattr(args, "repo", None),
+                harness=getattr(args, "harness", None),
+            )
+            print(format_cli_board(state))
+            return 0
+        if cmd in {"up", "start", "serve"}:
+            if args.foreground:
+                return serve_board(port=args.port, agency_dir=agency_dir)
+            info = start_daemon(port=args.port, agency_dir=agency_dir)
+            note = "already running" if info.get("already_running") else "started"
+            print(f"groundhog-agency board {note}: {info['url']} (pid {info['pid']}, log {info['log']})")
+            return 0
+        if cmd in {"down", "stop"}:
+            info = stop_daemon(agency_dir=agency_dir)
+            if info["stopped"]:
+                print(f"groundhog-agency board stopped (pid {info['pid']})")
+            else:
+                print("groundhog-agency board is not running")
+            return 0
+        if cmd == "restart":
+            info = restart_daemon(port=args.port, agency_dir=agency_dir)
+            print(f"groundhog-agency board restarted: {info['url']} (pid {info['pid']})")
+            return 0
+        if cmd == "status":
+            info = daemon_status(agency_dir=agency_dir)
+            if info["running"]:
+                print(f"running: {info['url']} (pid {info['pid']}, log {info['log']})")
+                return 0
+            print("stopped")
+            return 1
+        if cmd == "sync":
+            ops_path = HERE / "ops.py"
+            if not ops_path.is_file():
+                raise RuntimeError(f"ops.py not found next to {Path(__file__).name}")
+            proc = subprocess.run([sys.executable, "-I", str(ops_path), "sync", "--all"], check=False)
+            return int(proc.returncode)
+    except (RuntimeError, ValueError) as exc:
+        print(f"agency-board: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

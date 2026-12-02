@@ -312,13 +312,22 @@ def _git_show(project: Path, rev: str, path: str) -> str:
     return res.stdout if res.returncode == 0 else ""
 
 
+def _skip_blocker_msg(path: str, marker: str | None = None) -> str:
+    target = f"({marker}) in {path}" if marker else f"in {path}"
+    return (
+        f"introduced skipped/weakened test {target}; "
+        "use a runtime capability guard inside the test (e.g. `if shutil.which(...):`) "
+        "instead of `@pytest.mark.skipif` / `skip` / `xfail`"
+    )
+
+
 def _fallback_diff_test_scan(diff_text: str, path: str) -> list[str]:
     problems: list[str] = []
     deleted: Counter[str] = Counter()
     added: Counter[str] = Counter()
     for line in diff_text.splitlines():
         if SKIP_LINE_RE.match(line):
-            problems.append(f"introduced skipped/weakened test in {path}")
+            problems.append(_skip_blocker_msg(path))
         m_del = DELETED_TEST_RE.match(line)
         if m_del:
             deleted[m_del.group(1)] += 1
@@ -339,7 +348,7 @@ def _compare_py_test_stats(
     for path, before_tests, after_tests, before_skips, after_skips in per_file:
         for marker, after_count in after_skips.items():
             if after_count > before_skips[marker]:
-                problems.append(f"introduced skipped/weakened test ({marker}) in {path}")
+                problems.append(_skip_blocker_msg(path, marker))
         for name, before_count in before_tests.items():
             removed = before_count - after_tests[name]
             if removed > 0:
