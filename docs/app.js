@@ -17,23 +17,23 @@
       poster: 'assets/demos/demo-elderglen-showcase.png',
       vtt: 'assets/demos/demo-elderglen-showcase.vtt',
       hasAudio: true,
-      caption: '<strong>Realm of Elderglen — Full Narrated Walkthrough.</strong> Unmute for voiceover and auto-ducked orchestral score across 3D causality, tectonic and Parchment maps, 49 artworks, and the Content reader.',
+      caption: '<strong>Realm of Elderglen (narrated walkthrough).</strong> Unmute for voiceover and an auto-ducked orchestral score covering the 3D causal graph, tectonic and Parchment maps, 49 artworks, and the Content reader.',
     },
     '3d': {
       src: 'assets/demos/demo-3d-universe.mp4#t=1.2',
       poster: 'assets/demos/demo-3d-universe.png?v=2',
-      caption: '<strong>3D Causal Universe.</strong> Morph between Constellation, Chronos Helix, Causal Strata, and Orbital Sphere with streaming causal particle FX and radar navigation.',
+      caption: '<strong>3D causal universe.</strong> Switch between Constellation, Chronos Helix, Causal Strata, and Orbital Sphere layouts with causal particle streams and radar navigation.',
     },
     dataviz: {
       src: 'assets/demos/demo-dataviz.mp4#t=1.2',
       poster: 'assets/demos/demo-dataviz.png?v=2',
-      caption: '<strong>Timeline, Map, Trade &amp; Life.</strong> Animated Bézier causal arcs, Era Density Scrubber, biome halo atlas, 3-column Trade Sankey, and Ecological Web.',
+      caption: '<strong>Timeline, map, trade, and life.</strong> Animated Bézier causal arcs, Era Density Scrubber, biome halo atlas, 3-column Trade Sankey, and Ecological Web.',
     },
     gallery: {
       src: 'assets/demos/demo-command-gallery.mp4#t=1.2',
       poster: 'assets/demos/demo-command-gallery.png?v=2',
       hasAudio: true,
-      caption: '<strong>Gallery, Soundtrack &amp; Voices.</strong> Click <em>Unmute Audio</em> to hear the looping Lyria ambient score and voiced characters (<em>Selene</em> &amp; <em>Lyra</em>) across 20 fal.ai artworks, Lightbox, and Telemetry HUD.',
+      caption: '<strong>Gallery, soundtrack, and voices.</strong> Click <em>Unmute Audio</em> to hear the looping Lyria ambient score and voiced characters (<em>Selene</em> and <em>Lyra</em>) across 20 fal.ai artworks, Lightbox, and Telemetry HUD.',
     },
   };
 
@@ -134,10 +134,10 @@
   // ---- Multi-agent install switcher
   const AGENTS = {
     agy: {
-      title: 'Antigravity (Gemini) — Native Plugin + OAuth MCP',
-      desc: 'Symlink or clone WorldBuilder into your plugins folder. Antigravity automatically discovers plugin.json, all 15 skills, and mcp_config.json (fal.ai browser OAuth—no API key needed).',
+      title: 'Antigravity (Gemini): native plugin and OAuth MCP',
+      desc: 'Symlink or clone WorldBuilder into your plugins folder. Antigravity discovers plugin.json, all 15 skills, and mcp_config.json for fal.ai browser OAuth without an API key.',
       code: `git clone https://github.com/gofastercloud/worldbuilder.git ~/worldbuilder\nln -s ~/worldbuilder ~/.gemini/config/plugins/worldbuilder`,
-      note: 'Open Customizations → WorldBuilder to sign in to fal.ai via OAuth, then ask Antigravity to start a world or illustrate an entity.',
+      note: 'Open Customizations, then WorldBuilder to sign in to fal.ai via OAuth, then ask Antigravity to start a world or illustrate an entity.',
       specs: [
         ['Manifest', 'plugin.json auto-discovered'],
         ['Skills', '15 modular skills on demand'],
@@ -146,10 +146,10 @@
       ],
     },
     claude: {
-      title: 'Claude Code & Cowork — Plugin + Slash Commands',
-      desc: 'Load directly in Claude Code or upload as a Cowork plugin. Includes 11 /wb-* slash commands and .mcp.json wired to fal.ai OAuth.',
+      title: 'Claude Code & Cowork: plugin and slash commands',
+      desc: 'Load directly in Claude Code or upload as a Cowork plugin. Includes 11 /wb-* slash commands and .mcp.json configured for fal.ai OAuth.',
       code: `git clone https://github.com/gofastercloud/worldbuilder.git ~/worldbuilder\nclaude --plugin-dir ~/worldbuilder`,
-      note: 'In Cowork: Customize → Plugins → upload the repo zip or add as a marketplace. Try /wb-wizard, /wb-visualise, or /wb-art.',
+      note: 'In Cowork, open Customize, go to Plugins, and upload the repo zip or add it as a marketplace. Try /wb-wizard, /wb-visualise, or /wb-art.',
       specs: [
         ['Manifest', '.claude-plugin/plugin.json'],
         ['Commands', '11 /wb-* workflow shortcuts'],
@@ -158,7 +158,7 @@
       ],
     },
     codex: {
-      title: 'Codex / ChatGPT — Portable Skills Bundle',
+      title: 'Codex / ChatGPT: portable skills bundle',
       desc: 'Copy or symlink all 15 skill folders together into your Codex skills directory so compile, visualiser, and usage scripts share the vendored PyYAML library.',
       code: `git clone https://github.com/gofastercloud/worldbuilder.git ~/worldbuilder\nmkdir -p ~/.codex/skills\nln -s ~/worldbuilder/skills/* ~/.codex/skills/`,
       note: 'For artwork generation, add the remote Streamable HTTP MCP server https://mcp.fal.ai/mcp-relay with OAuth.',
