@@ -58,16 +58,6 @@ COLUMN_ALIASES: dict[str, str] = {
     "done": "done",
 }
 
-HARNESS_CHOICES: tuple[str, ...] = ("claude", "agy", "codex")
-_HARNESS_ALIASES: dict[str, str] = {
-    "claude": "claude",
-    "claude-code": "claude",
-    "agy": "agy",
-    "antigravity": "agy",
-    "codex": "codex",
-    "unknown": "unknown",
-}
-
 _GITHUB_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _PR_NUMBER_RE = re.compile(r"/pull/(\d+)(?:$|[/?#])")
 _CSP_HEADER = (
@@ -139,7 +129,7 @@ def normalise_harness_filter(raw: str | None) -> str | None:
     cleaned = raw.strip().lower()
     if not cleaned or cleaned == "all":
         return None
-    return _HARNESS_ALIASES.get(cleaned, cleaned)
+    return cleaned
 
 
 def normalise_repo_filter(raw: str | None) -> str | None:
@@ -214,12 +204,14 @@ def load_board_state(
             }
 
     cards: list[dict[str, Any]] = []
+    harnesses_seen: set[str] = set()
     root = board.agency_home(agency_dir)
     db_path = root / "board.db"
     if db_path.exists():
         conn: sqlite3.Connection | None = None
         try:
             conn = board.open_db(agency_dir=agency_dir)
+            assert conn is not None
             conn.row_factory = sqlite3.Row
             for row in conn.execute(
                 "SELECT slug, path, policy, registered_at, last_synced_at FROM repos ORDER BY slug ASC"
@@ -256,6 +248,8 @@ def load_board_state(
                     }
                 ticket_num = int(row["ticket"])
                 card_harness = str(row["harness"] or "unknown").strip().lower() or "unknown"
+                if card_harness and card_harness != "unknown":
+                    harnesses_seen.add(card_harness)
                 if repo_filter is not None and slug.lower() != repo_filter.lower():
                     continue
                 if harness_filter is not None and card_harness != harness_filter:
@@ -317,7 +311,7 @@ def load_board_state(
             "harness": harness_filter,
         },
         "repos": repos_list,
-        "harnesses": list(HARNESS_CHOICES),
+        "harnesses": sorted(harnesses_seen),
         "columns": columns_payload,
         "counts": counts,
         "tickets": cards,
@@ -331,7 +325,7 @@ def render_card_html(card: dict[str, Any]) -> str:
     raw_title = str(card.get("title") or "").strip() or f"Ticket #{ticket_num}"
     title = escape_html(raw_title)
     harness_raw = str(card.get("harness") or "unknown").strip().lower()
-    harness_cls = harness_raw if harness_raw in {"claude", "agy", "codex"} else "unknown"
+    harness_cls = re.sub(r"[^a-z0-9_-]", "", harness_raw) or "unknown"
     harness = escape_html(harness_raw or "unknown")
     model = escape_html(card.get("model") or "")
     attempt = int(card.get("attempt") or 0)
@@ -728,26 +722,10 @@ BOARD_HTML = r"""<!doctype html>
     font-weight: 600;
     padding: 1px 7px;
     border-radius: 4px;
-    border: 1px solid transparent;
-    flex-shrink: 0;
-  }
-
-  .harness-claude {
-    background: #fef2ec;
-    color: #9a3412;
-    border-color: #fed7aa;
-  }
-
-  .harness-agy {
+    border: 1px solid #bfdbfe;
     background: #eff6ff;
     color: #1e40af;
-    border-color: #bfdbfe;
-  }
-
-  .harness-codex {
-    background: #ecfdf5;
-    color: #065f46;
-    border-color: #a7f3d0;
+    flex-shrink: 0;
   }
 
   .harness-unknown {
@@ -931,9 +909,6 @@ BOARD_HTML = r"""<!doctype html>
         Harness
         <select id="harness-filter" aria-label="Filter by harness">
           <option value="">All harnesses</option>
-          <option value="claude">claude</option>
-          <option value="agy">agy</option>
-          <option value="codex">codex</option>
         </select>
       </label>
       <button type="button" class="refresh-btn" id="refresh-btn">Refresh</button>
@@ -992,7 +967,7 @@ BOARD_HTML = r"""<!doctype html>
     const rawTitle = (card.title || "").trim() || ("Ticket #" + num);
     const title = escHtml(rawTitle);
     const rawHarness = String(card.harness || "unknown").toLowerCase();
-    const hClass = ["claude", "agy", "codex"].includes(rawHarness) ? rawHarness : "unknown";
+    const hClass = rawHarness.replace(/[^a-z0-9_-]/g, "") || "unknown";
     const harness = escHtml(rawHarness);
     const model = escHtml(card.model || "");
     const attempt = Number(card.attempt) || 0;
@@ -1051,8 +1026,26 @@ BOARD_HTML = r"""<!doctype html>
     repoSelect.value = slugs.includes(current) ? current : "";
   }
 
+  function syncHarnessOptions(harnesses) {
+    const current = harnessSelect.value;
+    const labels = (harnesses || []).map(function (h) { return String(h || ""); }).filter(Boolean);
+    const existing = Array.from(harnessSelect.options).slice(1).map(function (o) { return o.value; });
+    if (existing.length === labels.length && existing.every(function (v, i) { return v === labels[i]; })) {
+      return;
+    }
+    harnessSelect.innerHTML = '<option value="">All harnesses</option>';
+    labels.forEach(function (label) {
+      const opt = document.createElement("option");
+      opt.value = label;
+      opt.textContent = label;
+      harnessSelect.appendChild(opt);
+    });
+    harnessSelect.value = labels.includes(current) ? current : "";
+  }
+
   function renderBoard(data) {
     syncRepoOptions(data.repos || []);
+    syncHarnessOptions(data.harnesses || []);
     const counts = data.counts || {};
     document.querySelectorAll("[data-count]").forEach(function (el) {
       const key = el.getAttribute("data-count");
@@ -1139,7 +1132,7 @@ class _BoardHTTPServer(ThreadingHTTPServer):
 
 
 class _BoardRequestHandler(BaseHTTPRequestHandler):
-    server: _BoardHTTPServer
+    server: _BoardHTTPServer  # type: ignore[assignment]
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -1454,9 +1447,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_cli.add_argument("--repo", default=None, help="filter by repository slug (owner/repo)")
     p_cli.add_argument(
         "--harness",
-        choices=["claude", "agy", "codex", "unknown"],
         default=None,
-        help="filter by harness (claude, agy, codex)",
+        help="filter by runtime/harness label",
     )
     p_cli.add_argument("--agency-dir", default=None, help=argparse.SUPPRESS)
 

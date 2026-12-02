@@ -13,7 +13,7 @@ labels: ''
 
 ## UI / frontend-design (if applicable)
 <!-- Delete if this ticket does not touch UI, styling, HTML/CSS/JS front-ends, or rendered media. -->
-- [ ] Read and apply `.agents/skills/frontend-design/SKILL.md` (Claude: `.claude/skills/frontend-design/SKILL.md`)
+- [ ] Read and apply `.agents/skills/agency-frontend-design/SKILL.md`
 - [ ] Capture and inspect rendered desktop and mobile screenshots; attach visual-check summary to reply `NOTES`
 
 ## Fast verify

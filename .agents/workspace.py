@@ -110,7 +110,7 @@ def validate_ws_path(project: Path, candidate: Path) -> Path:
         raise ValueError(f"refusing symlinked workspace path: {candidate}")
     probe = cand_abs
     while probe != probe.parent:
-        if probe == ws_root_raw or probe == ws_root:
+        if probe in (ws_root_raw, ws_root):
             break
         if probe.is_symlink():
             raise ValueError(f"refusing symlinked workspace ancestor: {probe}")
@@ -289,10 +289,7 @@ def create_workspace(
     t = _validate_ticket(ticket)
     ref = base or "HEAD"
     base_commit = _git_text(project_root, ["rev-parse", "--verify", ref]).strip()
-    if base:
-        base_branch = base
-    else:
-        base_branch = _git_text(project_root, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
+    base_branch = base or _git_text(project_root, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
 
     ws_dir = validate_ws_path(project_root, project_root / WS_DIRNAME / f"t-{t}")
     if ws_dir.exists() or ws_dir.is_symlink():

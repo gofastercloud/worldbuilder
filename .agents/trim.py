@@ -66,7 +66,7 @@ _ERROR_LINE_RE = re.compile(
     r"^\s*>\s+\S|"
     r"^\s*Traceback \(most recent call last\):|"
     r"^\s*-->\s+\S+:\d+(?::\d+)?|"
-    r"^\s*[●×✕✖]\s+\S|"
+    r"^\s*[●×✕✖]\s+\S|"  # noqa: RUF001
     r"^\s*not ok\s+\d+|"
     r"^\s*npm\s+(?:ERR!|error)\b|"
     r"\b(?:error|fatal|failed):|"
