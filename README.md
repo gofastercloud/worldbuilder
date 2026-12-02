@@ -89,4 +89,4 @@ Contributor rules are in [AGENTS.md](./AGENTS.md).
 
 ## Licence
 
-Apache 2.0. The vendored PyYAML is MIT licensed (see `skills/world-validate/scripts/vendor/`).
+MIT. The vendored PyYAML is MIT licensed (see `skills/world-validate/scripts/vendor/`).
